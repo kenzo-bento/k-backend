@@ -1,0 +1,117 @@
+from datetime import timedelta, datetime, timezone
+import os
+from sqlite3 import Connection
+from jose import jwt 
+from model.user import User, UserCreate, UserHashed
+from error import Missing
+from data import user as data
+from dotenv import load_dotenv
+from model.routine import default_routine_profile
+from data.routine import create_routine_profile
+
+from pwdlib import PasswordHash
+from pwdlib.exceptions import UnknownHashError
+
+
+password_hash = PasswordHash.recommended()
+
+load_dotenv()
+
+SECRET_KEY = os.getenv("SECRET_KEY")
+ALGORITHM = "HS256"
+
+def verify_password(plain: str, hash:str) -> bool:
+    """Hash <plain> and compare with <has> from database"""
+    try:
+        return password_hash.verify(plain, hash)
+    except (UnknownHashError):
+        return False
+
+def get_hash(plain:str) -> str:
+    """Return hash of a <plain> string"""
+    return password_hash.hash(plain)
+
+def get_jwt_user_id(token:str)->str|None:
+    """Return user ID from JWT access <token>"""
+    try: 
+        payload = jwt.decode(token, SECRET_KEY, algorithms = [ALGORITHM], options={
+                "require_exp": True,
+                "require_sub": True,
+            },)
+        sub = payload.get("sub")
+
+        if not isinstance(sub, str) or not sub.isdigit():
+            return None
+
+        user_id = int(sub)
+
+        if user_id <= 0:
+            return None
+
+        return user_id
+
+    except (jwt.JWTError, TypeError, ValueError):
+        return None
+
+def lookup_user_by_name(conn: Connection, name: str) -> UserHashed | None:
+    try:
+        return data.get_one_hashed(conn, name)
+    except Missing:
+        return None
+
+
+def lookup_user_by_id(conn: Connection, user_id: int) -> UserHashed | None:
+    try:
+        return data.get_one_by_id_hashed(conn, user_id)
+    except Missing:
+        return None
+
+def get_current_user(conn: Connection, token:str) -> UserHashed | None:
+    """Decode an OAuth access <token> and return the User"""
+    if not (user_id := get_jwt_user_id(token)):
+        return None
+    if (user := lookup_user_by_id(conn, user_id)):
+        public_user = User(user_id = user.user_id, name = user.name, email = user.email)
+        return public_user
+    return None
+
+def auth_user(conn: Connection, name:str, plain:str) -> User | None:
+    """Authenticate user <name> and <plain> password"""
+    if not (user := lookup_user_by_name(conn, name)):
+        return None
+    if not verify_password(plain, user.hash):
+        return None
+    return user
+
+def create_access_token(data:dict,
+                        expires: timedelta | None = None):
+    """Return a JWT access token"""
+    src = data.copy()
+    now = datetime.now(timezone.utc)
+    if not expires:
+        expires = timedelta(minutes = 15)
+    src.update({"exp" : now + expires})
+    encoded_jwt = jwt.encode(src, SECRET_KEY, algorithm = ALGORITHM)
+    return encoded_jwt
+
+def create(conn: Connection, user: UserCreate) -> User:
+    hashed = get_hash(user.password)
+
+    with conn:
+        new_user = data.create_user(
+            conn,
+            {"name" : user.name, "email" : user.email, "hash" : hashed},
+        )
+
+        profile = default_routine_profile(new_user.user_id, user.timezone)
+        create_routine_profile(conn, profile)
+
+    return new_user
+
+def modify(conn: Connection, new_name: str, user_id: int) -> User:
+    with conn:
+        return data.modify(conn, new_name, user_id)
+
+def delete(conn: Connection, user_id : int) -> None:
+    with conn:
+        return data.delete(conn, user_id)
