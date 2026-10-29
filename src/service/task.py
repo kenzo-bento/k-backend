@@ -17,9 +17,11 @@ def modify(
     id: int,
     task: TaskUpdate,
     user_id: int,
+    timezone: str | None = None,
 ) -> Task:
+    """Update a task, reading any offset-less time as the user's local time."""
     with conn:
-        return data.modify(conn, id, task, user_id)
+        return data.modify(conn, id, task, user_id, timezone)
 
 def delete(conn: Connection, id: int, user_id: int) -> None:
     with conn:

@@ -1,4 +1,5 @@
 from sqlite3 import Connection
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.security import OAuth2PasswordRequestForm
@@ -59,12 +60,36 @@ def create(
 
 @router.patch("/me")
 def modify(
-    new_name: str,
+    new_name: str | None = None,
+    timezone: str | None = None,
     current_user: User = Depends(get_current_user),
     conn: Connection = Depends(db),
 ) -> User:
+    """Rename the user and/or set the IANA timezone their times are read in.
+
+    The timezone is what "11 pm" means for this user: naive timestamps are
+    read as wall-clock times in it. Changing it does not rewrite times that
+    are already scheduled.
+    """
+    if new_name is None and timezone is None:
+        raise HTTPException(
+            status_code = 422,
+            detail = "Provide new_name, timezone, or both",
+        )
+
+    if timezone is not None:
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise HTTPException(status_code = 422, detail = "Invalid timezone")
+
     try:
-        return service.modify(conn, new_name, current_user.user_id)
+        return service.modify(
+            conn,
+            current_user.user_id,
+            new_name = new_name,
+            timezone = timezone,
+        )
     except Duplicate as exc:
         raise HTTPException(status_code = 409, detail = exc.msg)
     except Missing as exc:

@@ -5,6 +5,7 @@ class User(BaseModel):
     user_id: int
     email : EmailStr
     name: str
+    timezone: str = "UTC"
 
 
 class UserCreate(BaseModel):
@@ -34,3 +35,4 @@ class UserHashed(BaseModel):
     email : EmailStr
     name: str
     hash : str
+    timezone: str = "UTC"

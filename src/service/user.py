@@ -5,17 +5,12 @@ from jose import jwt
 from model.user import User, UserCreate, UserHashed
 from error import Missing
 from data import user as data
-from dotenv import load_dotenv
-from model.routine import default_routine_profile
-from data.routine import create_routine_profile
 
 from pwdlib import PasswordHash
 from pwdlib.exceptions import UnknownHashError
 
 
 password_hash = PasswordHash.recommended()
-
-load_dotenv()
 
 SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = "HS256"
@@ -71,7 +66,12 @@ def get_current_user(conn: Connection, token:str) -> UserHashed | None:
     if not (user_id := get_jwt_user_id(token)):
         return None
     if (user := lookup_user_by_id(conn, user_id)):
-        public_user = User(user_id = user.user_id, name = user.name, email = user.email)
+        public_user = User(
+            user_id = user.user_id,
+            name = user.name,
+            email = user.email,
+            timezone = user.timezone,
+        )
         return public_user
     return None
 
@@ -100,17 +100,25 @@ def create(conn: Connection, user: UserCreate) -> User:
     with conn:
         new_user = data.create_user(
             conn,
-            {"name" : user.name, "email" : user.email, "hash" : hashed},
+            {
+                "name" : user.name,
+                "email" : user.email,
+                "hash" : hashed,
+                "timezone" : user.timezone,
+            },
         )
-
-        profile = default_routine_profile(new_user.user_id, user.timezone)
-        create_routine_profile(conn, profile)
 
     return new_user
 
-def modify(conn: Connection, new_name: str, user_id: int) -> User:
+def modify(
+    conn: Connection,
+    user_id: int,
+    new_name: str | None = None,
+    timezone: str | None = None,
+) -> User:
+    """Rename the user and/or set the timezone their times are read in."""
     with conn:
-        return data.modify(conn, new_name, user_id)
+        return data.modify(conn, user_id, new_name, timezone)
 
 def delete(conn: Connection, user_id : int) -> None:
     with conn:

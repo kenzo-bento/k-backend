@@ -43,7 +43,9 @@ def modify(
     conn: Connection = Depends(db),
 ) -> Task:
     try:
-        return service.modify(conn, id, task, current_user.user_id)
+        return service.modify(
+            conn, id, task, current_user.user_id, current_user.timezone
+        )
     except Missing as exc:
         raise HTTPException(status_code = 404, detail=exc.msg)
 

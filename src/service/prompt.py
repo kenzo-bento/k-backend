@@ -1,126 +1,42 @@
-from model.task import TaskCreate, Task
-from model.prompt import Prompt
-from datetime import datetime, timedelta, timezone
 from sqlite3 import Connection
-from data.routine import (
-    get_routine_profile,
-    update_routine_profile
-)
+
+from model.prompt import Prompt
+from model.task import Task
+
 import data.task as data
-from llm.scheduling import schedule_tasks
-from llm.personalize import get_routines
+from validation.schedule import validate_proposal
+from workflows.feedback_loop import generate_schedule
 
 
-def as_utc(dt: datetime) -> datetime:
-    """Convert a timezone-aware datetime to UTC."""
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        raise ValueError("Datetime must include a timezone")
-    return dt.astimezone(timezone.utc)
-
-
-def validate_scheduled_tasks(
-    new_tasks: list[TaskCreate],
-    existing_tasks: list[Task],
-    planning_start: datetime,
-    planning_end: datetime,
-) -> None:
-    # An empty list is valid.
-    if not new_tasks:
-        return
-
-    window_start = as_utc(planning_start)
-    window_end = as_utc(planning_end)
-
-    # Validate each task's time range and planning window.
-    for task in new_tasks:
-        task_start = as_utc(task.start_time)
-        task_end = as_utc(task.end_time)
-
-        if task_end <= task_start:
-            raise ValueError(
-                f"Task '{task.name}' must end after it starts"
-            )
-
-        if task_start < window_start or task_end > window_end:
-            raise ValueError(
-                f"Task '{task.name}' is outside the planning window"
-            )
-
-    # Check for overlap with existing tasks.
-    for task in new_tasks:
-        for existing in existing_tasks:
-            if (
-                as_utc(task.start_time) < as_utc(existing.end_time)
-                and as_utc(task.end_time) > as_utc(existing.start_time)
-            ):
-                raise ValueError(
-                    f"Task '{task.name}' overlaps with "
-                    f"existing task '{existing.name}'"
-                )
-
-    # Check for overlap between newly generated tasks.
-    for i, task_a in enumerate(new_tasks):
-        for task_b in new_tasks[i + 1:]:
-            if (
-                as_utc(task_a.start_time) < as_utc(task_b.end_time)
-                and as_utc(task_a.end_time) > as_utc(task_b.start_time)
-            ):
-                raise ValueError(
-                    f"Task '{task_a.name}' overlaps with "
-                    f"new task '{task_b.name}'"
-                )
-
-
-
-def create(
+async def create(
     conn: Connection,
     prompt: Prompt,
     user_id: int,
-) -> list[Task] | ValueError:
+    timezone: str | None = None,
+) -> list[Task]:
+    """Turn a free-text request into persisted schedule changes.
 
-    ROUTINE_UPDATE_INTERVAL = 50
+    The agents decide what to do and never touch the database; this
+    function is the only writer. Every agent call happens before the
+    write transaction, so the connection holds no write lock while the
+    models run.
 
-    routine = get_routine_profile(conn, user_id)
-
-    existing_tasks = data.get_next_week(conn, user_id)
-
-    now = datetime.now(timezone.utc)
-    planning_start = now
-    planning_end = planning_start + timedelta(days = 7)
-
-    tasks = schedule_tasks(
-        user_prompt = prompt.input,
-        existing_tasks = existing_tasks,
-        routine_preferences = routine.model_dump(mode='json'),
-        planning_start = planning_start,
-        planning_end = planning_end,
-        timezone = routine.timezone,
+    ``timezone`` is the user's own zone: the agents reason in it, and any
+    timestamp that arrives without an offset is read as local time there.
+    """
+    proposal = await generate_schedule(
+        user_id=user_id,
+        user_prompt=prompt.input,
+        timezone=timezone,
+        validate_proposal=validate_proposal,
     )
 
-    if not tasks:
-        return []
-
-    validate_scheduled_tasks(
-        new_tasks=tasks,
-        existing_tasks=existing_tasks,
-        planning_start=planning_start,
-        planning_end=planning_end,
-    )
-
-    previous_count = data.count_tasks(conn, user_id)
-
-    # Keep the LLM call out of the transaction so no write lock is held.
+    # One transaction: either the whole proposal lands or none of it does.
     with conn:
-        saved_tasks = data.create(conn, tasks, user_id)
-        current_count = data.count_tasks(conn, user_id)
+        created = data.create(conn, proposal.tasks, user_id, timezone)
+        updated = [
+            data.modify(conn, update.id, update, user_id, timezone)
+            for update in proposal.updates
+        ]
 
-    if (
-        current_count // ROUTINE_UPDATE_INTERVAL
-        > previous_count // ROUTINE_UPDATE_INTERVAL
-    ):
-        all_tasks = data.get_all(conn, user_id)
-        new_routine_profile = get_routines(all_tasks, user_id, routine.timezone)
-        with conn:
-            update_routine_profile(conn, new_routine_profile)
-
-    return saved_tasks
+    return [*created]
