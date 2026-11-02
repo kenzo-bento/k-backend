@@ -45,6 +45,19 @@ def test_connect_returns_url_and_sets_binding_cookie(client, stub):
     assert "HttpOnly" in cookie
     assert "Path=/google" in cookie
     assert "samesite=lax" in cookie.lower()
+    assert "Secure" not in cookie
+
+
+def test_connect_over_https_sets_a_cross_site_cookie(client, stub, monkeypatch):
+    # Deployed, the frontend's fetch is cross-site, so only SameSite=None
+    # (which requires Secure) lets the browser keep the cookie.
+    monkeypatch.setattr(google, "REDIRECT_URI", "https://api.k.test/google/callback")
+    stub(google, "get_authorization_url", ("https://accounts.google.com/auth?x=1", "the-binding"))
+
+    cookie = client.get("/google/connect").headers["set-cookie"]
+
+    assert "samesite=none" in cookie.lower()
+    assert "Secure" in cookie
 
 
 def test_connect_requires_auth(client_for):

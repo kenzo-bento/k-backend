@@ -27,6 +27,23 @@ router = APIRouter(
 )
 
 
+def _binding_cookie_attrs() -> dict:
+    """Attributes for setting and deleting the binding cookie.
+
+    Deployed, the frontend is on another site, and its cross-site fetch can
+    only set a SameSite=None cookie, which browsers accept only when Secure.
+    Plain-http local development can't send Secure cookies everywhere, and
+    its frontend and backend share a site, so it keeps Lax.
+    """
+    secure = service.REDIRECT_URI.startswith("https://")
+    return {
+        "path": router.prefix,
+        "httponly": True,
+        "secure": secure,
+        "samesite": "none" if secure else "lax",
+    }
+
+
 def _settings_redirect(connected: bool, reason: str | None = None) -> RedirectResponse:
     params = {"google_connected": str(connected).lower()}
 
@@ -34,7 +51,7 @@ def _settings_redirect(connected: bool, reason: str | None = None) -> RedirectRe
         params["reason"] = reason
 
     response = RedirectResponse(f"{FRONTEND_URL}/settings?{urlencode(params)}")
-    response.delete_cookie(BINDING_COOKIE, path=router.prefix)
+    response.delete_cookie(BINDING_COOKIE, **_binding_cookie_attrs())
 
     return response
 
@@ -63,10 +80,7 @@ def connect_google(
         BINDING_COOKIE,
         binding,
         max_age=service.OAUTH_MAX_AGE,
-        path=router.prefix,
-        httponly=True,
-        secure=service.REDIRECT_URI.startswith("https://"),
-        samesite="lax",
+        **_binding_cookie_attrs(),
     )
 
     return {"authorization_url": authorization_url}
