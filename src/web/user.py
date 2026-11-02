@@ -1,4 +1,4 @@
-from sqlite3 import Connection
+from data import Connection
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Depends, Request

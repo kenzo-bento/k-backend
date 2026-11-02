@@ -1,4 +1,3 @@
-import sqlite3
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -149,23 +148,14 @@ def test_count_tasks(conn, user, make_task):
     assert task_data.count_tasks(conn, user.user_id) == 2
 
 
-def test_create_tables_adds_source_to_an_old_task_table(tmp_path):
-    old = sqlite3.connect(tmp_path / "old.db")
-    old.execute("""
-        CREATE TABLE task (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
-            name TEXT NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL,
-            completed INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL,
-            fixed INTEGER NOT NULL DEFAULT 0, category TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-    """)
-
-    task_data.create_tables(old)
-
-    columns = [row[1] for row in old.execute("PRAGMA table_info(task)")]
+def test_task_table_ends_with_source_and_project_id(conn):
+    # row_to_model reads ``select *`` rows by position.
+    columns = [row[0] for row in conn.execute(
+        "select column_name from information_schema.columns"
+        " where table_schema = current_schema() and table_name = %s order by ordinal_position",
+        ('task',),
+    )]
     assert columns[-2:] == ["source", "project_id"]
-    old.close()
 
 
 # --- project_id ----------------------------------------------------------------

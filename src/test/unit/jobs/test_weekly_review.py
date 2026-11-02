@@ -2,7 +2,6 @@
 agents stubbed, so no test reaches a model."""
 
 import asyncio
-import json
 from datetime import time
 
 import pytest
@@ -79,7 +78,7 @@ def test_evaluates_and_stores_the_previous_week(conn, make_user, judge):
 
     evaluation_id = run(user.user_id)
 
-    assert stored(conn) == [(user.user_id, 70.0, json.dumps(["kept buffers"]))]
+    assert stored(conn) == [(user.user_id, 70.0, ["kept buffers"])]
     assert evaluation_id == conn.execute("select id from weekly_evaluation").fetchone()[0]
     assert judge.calls[0]["context"] == {"user_id": str(user.user_id), "timezone": "Europe/Berlin"}
 

@@ -1,5 +1,8 @@
+import logging
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_timezone(timezone: str | None) -> ZoneInfo:
@@ -12,6 +15,7 @@ def resolve_timezone(timezone: str | None) -> ZoneInfo:
     try:
         return ZoneInfo(timezone) if timezone else ZoneInfo("UTC")
     except (ZoneInfoNotFoundError, ValueError):
+        logger.warning("Unknown timezone %r; falling back to UTC", timezone)
         return ZoneInfo("UTC")
 
 

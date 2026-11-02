@@ -1,31 +1,10 @@
 from datetime import datetime, timezone
-from sqlite3 import Connection
 
+from data import Connection
 from model.task import Task
 
 
-def create_tables(conn: Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS xtasks (
-            id INTEGER PRIMARY KEY,
-            user_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            start_time TEXT NOT NULL,
-            end_time TEXT NOT NULL,
-            completed INTEGER NOT NULL,
-            priority INTEGER NOT NULL,
-            fixed INTEGER NOT NULL,
-            category TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            google_event_id TEXT,
-            deleted_at TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS xtasks_user_event
-        ON xtasks (user_id, google_event_id)
-    """)
-
+# The schema lives in backend/migrations.
 
 def create(
     conn: Connection,
@@ -39,26 +18,38 @@ def create(
     sync checks it so a deleted task's event is never imported again.
     """
     qry = """
-        INSERT OR REPLACE INTO xtasks
+        INSERT INTO xtasks
         (id, user_id, name, start_time, end_time, completed, priority,
          fixed, category, updated_at, google_event_id, deleted_at)
-        VALUES (:id, :user_id, :name, :start_time, :end_time, :completed,
-                :priority, :fixed, :category, :updated_at, :google_event_id,
-                :deleted_at)
+        VALUES (%(id)s, %(user_id)s, %(name)s, %(start_time)s, %(end_time)s,
+                %(completed)s, %(priority)s, %(fixed)s, %(category)s,
+                %(updated_at)s, %(google_event_id)s, %(deleted_at)s)
+        ON CONFLICT (id) DO UPDATE SET
+            user_id = excluded.user_id,
+            name = excluded.name,
+            start_time = excluded.start_time,
+            end_time = excluded.end_time,
+            completed = excluded.completed,
+            priority = excluded.priority,
+            fixed = excluded.fixed,
+            category = excluded.category,
+            updated_at = excluded.updated_at,
+            google_event_id = excluded.google_event_id,
+            deleted_at = excluded.deleted_at
     """
     params = {
         "id": task.id,
         "user_id": user_id,
         "name": task.name,
-        "start_time": task.start_time.isoformat(),
-        "end_time": task.end_time.isoformat(),
+        "start_time": task.start_time,
+        "end_time": task.end_time,
         "completed": task.completed,
         "priority": task.priority,
         "fixed": task.fixed,
         "category": task.category,
-        "updated_at": task.updated_at.isoformat(),
+        "updated_at": task.updated_at,
         "google_event_id": google_event_id,
-        "deleted_at": datetime.now(timezone.utc).isoformat(),
+        "deleted_at": datetime.now(timezone.utc),
     }
     conn.execute(qry, params)
 
@@ -67,7 +58,7 @@ def is_deleted_event(conn: Connection, user_id: int, google_event_id: str) -> bo
     """Whether this Google event belonged to a task the user deleted."""
     qry = """
         SELECT 1 FROM xtasks
-        WHERE user_id = :user_id AND google_event_id = :google_event_id
+        WHERE user_id = %(user_id)s AND google_event_id = %(google_event_id)s
         LIMIT 1
     """
     params = {"user_id": user_id, "google_event_id": google_event_id}

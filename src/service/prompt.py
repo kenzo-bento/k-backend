@@ -1,4 +1,4 @@
-from sqlite3 import Connection
+from data import Connection
 import logging
 
 logger = logging.getLogger(__name__)

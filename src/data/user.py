@@ -1,54 +1,11 @@
-from sqlite3 import Connection, IntegrityError
+from data import Connection, IntegrityError
 
 from model.user import User, UserHashed
 from error import Missing, Duplicate
 
 
-# IANA name of the zone the user's wall-clock times are expressed in. The
-# scheduler needs it to tell "11 pm" from 11 pm UTC; see data.task.
-TIMEZONE_COLUMN = "timezone text NOT NULL DEFAULT 'UTC'"
-
-
-def _ensure_column(
-    conn: Connection,
-    table: str,
-    column: str,
-    definition: str,
-) -> None:
-    """Add <column> to <table> when an older database predates it.
-
-    ``create table if not exists`` leaves existing tables untouched, so a
-    database created before the column existed needs an explicit ALTER.
-    Rows already present take the column's default.
-    """
-    existing = {
-        row[1] for row in conn.execute(f"PRAGMA table_info({table})")
-    }
-
-    if column not in existing:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
-
-
-def create_tables(conn: Connection) -> None:
-    conn.execute("""create table if not exists
-                user(
-                    user_id integer primary key AUTOINCREMENT,
-                    name text NOT NULL UNIQUE,
-                    email text NOT NULL UNIQUE,
-                    hash text NOT NULL,
-                    timezone text NOT NULL DEFAULT 'UTC')""")
-
-    conn.execute("""create table if not exists
-                xuser(
-                    user_id integer primary key NOT NULL,
-                    name text NOT NULL,
-                    email text NOT NULL,
-                    hash text NOT NULL,
-                    timezone text NOT NULL DEFAULT 'UTC')""")
-
-    _ensure_column(conn, "user", "timezone", TIMEZONE_COLUMN)
-    _ensure_column(conn, "xuser", "timezone", TIMEZONE_COLUMN)
-
+# "user" is a reserved word in Postgres, so the table name is always quoted.
+# The schema lives in backend/migrations.
 
 def row_to_model(row:tuple)->User:
     user_id, name, email, timezone = row
@@ -73,8 +30,8 @@ def get_one_hashed(conn: Connection, name : str) -> User:
     row = conn.execute(
         """
         select user_id, name, email, hash, timezone
-        FROM user
-        WHERE name = ?
+        FROM "user"
+        WHERE name = %s
         """,
         (name,),
     ).fetchone()
@@ -87,8 +44,8 @@ def get_one_by_id(conn: Connection, user_id: int) -> User:
     row = conn.execute(
         """
         select user_id, name, email, timezone
-        FROM user
-        WHERE user_id = ?
+        FROM "user"
+        WHERE user_id = %s
         """,
         (user_id,),
     ).fetchone()
@@ -102,8 +59,8 @@ def get_one_by_id_hashed(conn: Connection, user_id: int):
     row = conn.execute(
         """
         select user_id, name, email, hash, timezone
-        FROM user
-        WHERE user_id = ?
+        FROM "user"
+        WHERE user_id = %s
         """,
         (user_id,),
     ).fetchone()
@@ -114,26 +71,27 @@ def get_one_by_id_hashed(conn: Connection, user_id: int):
     return row_to_model_hashed(row)
 
 def get_all(conn: Connection) -> list[User]:
-    qry = "select user_id, name, email, timezone from user"
+    qry = 'select user_id, name, email, timezone from "user"'
     rows = conn.execute(qry).fetchall()
     return [row_to_model(row) for row in rows]
 
 def create_user(conn: Connection, user_dict : dict) -> User:
     """Add <user> to the user table; the caller owns the transaction."""
-    qry = f"""insert into user
+    qry = """insert into "user"
     (name, email, hash, timezone)
     values
-    (:name, :email, :hash, :timezone)"""
+    (%(name)s, %(email)s, %(hash)s, %(timezone)s)
+    returning user_id"""
     params = {**user_dict, "timezone": user_dict.get("timezone") or "UTC"}
 
     try:
         curs = conn.execute(qry, params)
     except IntegrityError as e:
-        message = str(e).lower()
+        constraint = e.diag.constraint_name
 
-        if "user.name" in message:
+        if constraint == "user_name_key":
             detail = "Username already exists"
-        elif "user.email" in message:
+        elif constraint == "user_email_key":
             detail = "Email already exists"
         else:
             detail = "Username or email already exists"
@@ -141,7 +99,7 @@ def create_user(conn: Connection, user_dict : dict) -> User:
         raise Duplicate(msg=detail) from e
 
     return User(
-        user_id = curs.lastrowid,
+        user_id = curs.fetchone()[0],
         email = user_dict['email'],
         name = user_dict['name'],
         timezone = params["timezone"],
@@ -151,7 +109,7 @@ def create_xuser(conn: Connection, user: UserHashed) -> None:
     qry = """insert into xuser
     (user_id, name, email, hash, timezone)
     values
-    (:user_id, :name, :email, :hash, :timezone)"""
+    (%(user_id)s, %(name)s, %(email)s, %(hash)s, %(timezone)s)"""
     params = {
         'user_id' : user.user_id,
         'name' : user.name,
@@ -178,19 +136,19 @@ def modify(
     params = {"user_id": user_id}
 
     if new_name is not None:
-        fields.append("name=:name")
+        fields.append("name=%(name)s")
         params["name"] = new_name
 
     if timezone is not None:
-        fields.append("timezone=:timezone")
+        fields.append("timezone=%(timezone)s")
         params["timezone"] = timezone
 
     if not fields:
         raise ValueError("No fields provided to update")
 
-    qry = f"""update user set
+    qry = f"""update "user" set
     {', '.join(fields)}
-    where user_id=:user_id"""
+    where user_id=%(user_id)s"""
     try:
         curs = conn.execute(qry, params)
 
@@ -217,7 +175,7 @@ def delete(conn: Connection, user_id: int) -> None:
 
     # Remove the user from the active table.
     curs = conn.execute(
-        "DELETE FROM user WHERE user_id = ?",
+        'DELETE FROM "user" WHERE user_id = %s',
         (user_id,),
     )
 

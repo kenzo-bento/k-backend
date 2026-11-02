@@ -1,8 +1,9 @@
 """Shared setup for the K. backend tests.
 
-Tests run against their own SQLite database, ``backend/db/test.db``. It is
-recreated empty for every test and deleted when the session ends; the real
-database (``db/k.db``) is never opened.
+Tests run against the Postgres database at ``TEST_DATABASE_URL``, in their
+own schema, ``k_test``. The schema is recreated and migrated when the session
+starts, emptied before every test, and dropped when the session ends; no
+other schema is touched, so the URL may point at the app's own database.
 
 Environment variables are pinned here, before any app module is imported.
 Modules read their configuration at import time, and ``load_dotenv`` never
@@ -14,16 +15,15 @@ No test talks to Google or to a model: Google is replaced by
 
 import os
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from types import SimpleNamespace
 
 from cryptography.fernet import Fernet
 
-BACKEND_DIR = Path(__file__).resolve().parents[2]
-TEST_DB = BACKEND_DIR / "db" / "test.db"
+TEST_SCHEMA = "k_test"
 
 os.environ.update({
-    "SQLITE_DB": str(TEST_DB),
+    "DATABASE_URL": os.environ.get("TEST_DATABASE_URL", ""),
+    "DATABASE_SCHEMA": TEST_SCHEMA,
     "SECRET_KEY": "test-secret-key-not-for-production",
     "ANTHROPIC_API_KEY": "test-anthropic-key",
     "LANGSMITH_TRACING": "false",
@@ -35,10 +35,16 @@ os.environ.update({
     "GOOGLE_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode(),
     "GOOGLE_WEBHOOK_URL": "https://k.test/google/webhook",
     "FRONTEND_URL": "http://localhost:5173",
+    # An empty DSN disables Sentry, so test failures are never reported.
+    "SENTRY_DSN": "",
 })
 
 import pytest
 from googleapiclient.errors import HttpError
+from psycopg import sql
+
+if not os.environ["DATABASE_URL"]:
+    pytest.exit("Set TEST_DATABASE_URL to a Postgres URL to run the tests", returncode=4)
 
 import data
 import data.integration as integration_data
@@ -51,23 +57,51 @@ from model.user import UserCreate
 UTC = timezone.utc
 
 
-def _remove_test_db() -> None:
-    for suffix in ("", "-wal", "-shm"):
-        Path(f"{TEST_DB}{suffix}").unlink(missing_ok=True)
+def _run(statement) -> None:
+    conn = data.get_db()
+    try:
+        with conn:
+            conn.execute(statement)
+    finally:
+        conn.close()
+
+
+def _drop_test_schema() -> None:
+    _run(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(TEST_SCHEMA)))
+
+
+# Importing main migrates the database, so the schema has to exist before
+# any test module is collected, not just before the first test runs.
+_drop_test_schema()
+_run(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(TEST_SCHEMA)))
+data.init_db()
 
 
 @pytest.fixture(autouse=True)
 def test_db():
-    """A fresh, empty test database for every test."""
-    _remove_test_db()
-    data.init_db()
-    yield TEST_DB
+    """Empty every table, and restart its ids, before each test."""
+    conn = data.get_db()
+    try:
+        with conn:
+            tables = [
+                row[0] for row in conn.execute(
+                    "SELECT tablename FROM pg_tables"
+                    " WHERE schemaname = %s AND tablename <> 'schema_migrations'",
+                    (TEST_SCHEMA,),
+                )
+            ]
+            conn.execute(sql.SQL("TRUNCATE {} RESTART IDENTITY CASCADE").format(
+                sql.SQL(", ").join(sql.Identifier(TEST_SCHEMA, name) for name in tables)
+            ))
+    finally:
+        conn.close()
+    yield
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _cleanup_test_db():
     yield
-    _remove_test_db()
+    _drop_test_schema()
 
 
 @pytest.fixture

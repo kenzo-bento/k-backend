@@ -93,7 +93,7 @@ def test_delete_archives_into_xuser(conn):
 
     with pytest.raises(Missing):
         user_data.get_one_by_id(conn, user.user_id)
-    archived = conn.execute("select name, hash from xuser where user_id = ?", (user.user_id,)).fetchone()
+    archived = conn.execute("select name, hash from xuser where user_id = %s", (user.user_id,)).fetchone()
     assert archived == ("alice", "hashed")
 
 

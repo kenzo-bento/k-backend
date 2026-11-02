@@ -22,7 +22,7 @@ UTC = timezone.utc
 
 
 def links(conn, user_id) -> dict[str, int]:
-    rows = conn.execute("select google_event_id, task_id from map where user_id = ?", (user_id,))
+    rows = conn.execute("select google_event_id, task_id from map where user_id = %s", (user_id,))
     return dict(rows.fetchall())
 
 

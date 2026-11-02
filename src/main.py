@@ -7,6 +7,32 @@ from dotenv import load_dotenv
 # before anything below is imported.
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
+import os
+import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
+
+sentry_sdk.init(
+    dsn=os.getenv("SENTRY_DSN"),
+    environment=os.getenv("SENTRY_ENVIRONMENT", "development"),
+    # To customize collected data (user info, request bodies, AI inputs/outputs),
+    # see https://docs.sentry.io/platforms/python/data-management/data-collected/
+    # data_collection={"user_info": False},
+    # Set traces_sample_rate to 1.0 to capture 100%
+    # of transactions for tracing.
+    traces_sample_rate=0.5,
+    # Set profile_session_sample_rate to 1.0 to profile 100%
+    # of profile sessions.
+    profile_session_sample_rate=1.0,
+    # Set profile_lifecycle to "trace" to automatically
+    # run the profiler on when there is an active transaction
+    profile_lifecycle="trace",
+    integrations=[
+        LoggingIntegration(capture_sentry_logs=True),
+    ],
+    send_default_pii = False,
+)
+
+
 from contextlib import asynccontextmanager
 
 from apscheduler import AsyncScheduler, ConflictPolicy
@@ -21,7 +47,6 @@ from limiter import limiter
 from data import init_db
 import service.integration as google_service
 from jobs.weekly_review import review_all_users
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):

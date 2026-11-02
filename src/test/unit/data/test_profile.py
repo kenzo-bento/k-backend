@@ -1,4 +1,3 @@
-import sqlite3
 from datetime import time
 
 import pytest
@@ -122,20 +121,11 @@ def test_routine_length_is_capped():
         ProfilerUpdate(model_notes="x" * 4001)
 
 
-def test_create_tables_adds_routine_and_model_notes_to_an_old_profile_table(tmp_path):
-    old = sqlite3.connect(tmp_path / "old.db")
-    old.execute("""
-        CREATE TABLE profile (
-            user_id INTEGER PRIMARY KEY, wake_time TEXT NOT NULL, sleep_time TEXT NOT NULL,
-            focus_time TEXT NOT NULL, focus_length INTEGER NOT NULL
-        )
-    """)
-    old.execute("insert into profile values (1, '07:00:00', '23:00:00', 'mornings', 50)")
-
-    profile_data.create_tables(old)
-
-    columns = [row[1] for row in old.execute("PRAGMA table_info(profile)")]
+def test_profile_table_ends_with_routine_and_model_notes(conn):
+    # row_to_model reads ``select *`` rows by position.
+    columns = [row[0] for row in conn.execute(
+        "select column_name from information_schema.columns"
+        " where table_schema = current_schema() and table_name = %s order by ordinal_position",
+        ('profile',),
+    )]
     assert columns[-2:] == ["routine", "model_notes"]
-    existing = profile_data.get(old, 1)
-    assert (existing.routine, existing.model_notes) == (None, None)
-    old.close()

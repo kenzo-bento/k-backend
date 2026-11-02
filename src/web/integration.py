@@ -1,7 +1,7 @@
 import logging
 import os
 from datetime import datetime
-from sqlite3 import Connection
+from data import Connection
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, Header, HTTPException, Response

@@ -80,7 +80,11 @@ def test_delete_missing_or_another_users_habit_raises(conn, make_user):
 
 
 def test_table_has_no_target_frequency(conn):
-    columns = [row[1] for row in conn.execute("PRAGMA table_info(habit)")]
+    columns = [row[0] for row in conn.execute(
+        "select column_name from information_schema.columns"
+        " where table_schema = current_schema() and table_name = %s order by ordinal_position",
+        ('habit',),
+    )]
     assert "target_frequency" not in columns
 
 

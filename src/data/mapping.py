@@ -1,20 +1,10 @@
-from datetime import datetime, timezone
-from sqlite3 import Connection
+from data import Connection
 from error import Missing
 
-def create_tables(conn: Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS map (
-            user_id INTEGER NOT NULL,
-            task_id INTEGER NOT NULL,
-            google_event_id TEXT NOT NULL,
-            PRIMARY KEY (user_id, google_event_id)
-            UNIQUE (user_id, task_id)
-        )
-    """)
+# The schema lives in backend/migrations.
 
 def get_task_id(conn: Connection, user_id: int, google_event_id: str) -> int:
-    qry = """SELECT task_id FROM map WHERE user_id =:user_id AND google_event_id =:google_event_id"""
+    qry = """SELECT task_id FROM map WHERE user_id = %(user_id)s AND google_event_id = %(google_event_id)s"""
     params = {"user_id": user_id, "google_event_id" : google_event_id}
     row = conn.execute(qry, params).fetchone()
     if row is None:
@@ -26,8 +16,8 @@ def get_google_event_id(conn: Connection, user_id: int, task_id: int) -> str:
     qry = """
         SELECT google_event_id
         FROM map
-        WHERE user_id = :user_id
-        AND task_id = :task_id
+        WHERE user_id = %(user_id)s
+        AND task_id = %(task_id)s
     """
     params = {
         "user_id": user_id,
@@ -53,16 +43,17 @@ def create(
     repeat insert is not an error.
     """
     qry = """
-        INSERT OR IGNORE INTO map (
+        INSERT INTO map (
             user_id,
             task_id,
             google_event_id
         )
         VALUES (
-            :user_id,
-            :task_id,
-            :google_event_id
+            %(user_id)s,
+            %(task_id)s,
+            %(google_event_id)s
         )
+        ON CONFLICT DO NOTHING
     """
 
     params = {
@@ -76,19 +67,19 @@ def create(
     return None
 
 def delete_by_event(conn: Connection, user_id: int, google_event_id: str) -> bool:
-    qry = "DELETE FROM map WHERE user_id = :user_id AND google_event_id = :google_event_id"
+    qry = "DELETE FROM map WHERE user_id = %(user_id)s AND google_event_id = %(google_event_id)s"
     params = {"user_id": user_id, "google_event_id": google_event_id}
     curs = conn.execute(qry, params)
     return curs.rowcount == 1
 
 def delete_by_task(conn: Connection, user_id: int, task_id: int) -> bool:
-    qry = "DELETE FROM map WHERE user_id = :user_id AND task_id = :task_id"
+    qry = "DELETE FROM map WHERE user_id = %(user_id)s AND task_id = %(task_id)s"
     params = {"user_id": user_id, "task_id": task_id}
     curs = conn.execute(qry, params)
     return curs.rowcount == 1
 
 def delete_all(conn: Connection, user_id: int) -> int:
     """Drop every task/event link for the user; returns how many were removed."""
-    qry = "DELETE FROM map WHERE user_id = :user_id"
+    qry = "DELETE FROM map WHERE user_id = %(user_id)s"
     curs = conn.execute(qry, {"user_id": user_id})
     return curs.rowcount

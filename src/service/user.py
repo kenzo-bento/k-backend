@@ -1,6 +1,6 @@
 from datetime import timedelta, datetime, timezone
 import os
-from sqlite3 import Connection
+from data import Connection
 from jose import jwt 
 from model.user import User, UserCreate, UserHashed
 from error import Missing

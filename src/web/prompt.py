@@ -1,4 +1,4 @@
-from sqlite3 import Connection
+from data import Connection
 
 from fastapi import APIRouter, HTTPException, Depends
 from model.task import Task

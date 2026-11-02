@@ -1,4 +1,4 @@
-from sqlite3 import Connection
+from data import Connection
 
 from model.task import TaskCreate, Task, TaskUpdate
 from error import Missing
@@ -6,49 +6,20 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from helper.time import resolve_timezone
-from data.user import _ensure_column
 
 
-def create_tables(conn: Connection) -> None:
-    # ``source`` is the Google event ID a task was imported from, NULL for
-    # tasks created in K. Unlike the ``map`` links it survives a Google
-    # disconnect, so a reconnect can find imported tasks again.
-    # ``project_id`` links a task to one of the user's projects, NULL if
-    # it belongs to none.
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS task (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            start_time TEXT NOT NULL,
-            end_time TEXT NOT NULL,
-            completed INTEGER NOT NULL DEFAULT 0,
-            priority INTEGER NOT NULL,
-            fixed INTEGER NOT NULL DEFAULT 0,
-            category TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            source TEXT,
-            project_id INTEGER
-        )
-    """)
-    _ensure_column(conn, "task", "source", "source TEXT")
-    _ensure_column(conn, "task", "project_id", "project_id INTEGER")
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS task_user_source
-        ON task (user_id, source)
-    """)
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS task_user_project
-        ON task (user_id, project_id)
-    """)
+# The schema lives in backend/migrations. ``source`` is the Google event ID a
+# task was imported from, NULL for tasks created in K. Unlike the ``map``
+# links it survives a Google disconnect, so a reconnect can find imported
+# tasks again. ``project_id`` links a task to one of the user's projects,
+# NULL if it belongs to none.
 
 
 def stored_to_utc(value: datetime) -> datetime:
     """Normalize a timestamp read from storage to timezone-aware UTC.
 
-    Storage is UTC, and every row is written with an explicit offset. A
-    stored value without one is data written before that was true and is
-    read as UTC.
+    Times are stored as ``timestamptz``, which comes back aware in the
+    session's timezone. A naive value is read as UTC.
     """
     if value.tzinfo is None or value.utcoffset() is None:
         return value.replace(tzinfo = timezone.utc)
@@ -72,13 +43,13 @@ def row_to_model(row: tuple) -> Task:
     return Task(
         id = row[0],
         name = row[2],
-        start_time = stored_to_utc(datetime.fromisoformat(row[3])),
-        end_time = stored_to_utc(datetime.fromisoformat(row[4])),
-        completed = bool(row[5]),
+        start_time = stored_to_utc(row[3]),
+        end_time = stored_to_utc(row[4]),
+        completed = row[5],
         priority = row[6],
-        fixed = bool(row[7]),
+        fixed = row[7],
         category = row[8],
-        updated_at = stored_to_utc(datetime.fromisoformat(row[9])),
+        updated_at = stored_to_utc(row[9]),
         source = row[10],
         project_id = row[11],
     )
@@ -110,7 +81,7 @@ def _check_project(conn: Connection, project_id: int | None, user_id: int) -> No
     projects, so a task can't be linked to someone else's project."""
     if project_id is None:
         return
-    qry = "select 1 from project where id = :id and user_id = :user_id"
+    qry = "select 1 from project where id = %(id)s and user_id = %(user_id)s"
     if conn.execute(qry, {"id": project_id, "user_id": user_id}).fetchone() is None:
         raise Missing(msg=f"Project {project_id} not found")
 
@@ -118,12 +89,12 @@ def task_to_dict(task:Task) -> dict:
     return task.model_dump(mode='json')
 
 def get_all(conn: Connection, user_id: int) -> list[Task]:
-    qry = "select * from task where user_id = ?"
+    qry = "select * from task where user_id = %s"
     rows = conn.execute(qry, (user_id,)).fetchall()
     return [row_to_model(row) for row in rows]
 
 def get_one(conn: Connection, id: int, user_id: int) -> Task:
-    qry = "select * from task where id=:id and user_id=:user_id"
+    qry = "select * from task where id=%(id)s and user_id=%(user_id)s"
     params = {"id" : id, "user_id" : user_id}
     row = conn.execute(qry, params).fetchone()
     if row:
@@ -131,67 +102,51 @@ def get_one(conn: Connection, id: int, user_id: int) -> Task:
     else:
         raise Missing(msg=f"Task {id} not found")
 
+def _overlapping(
+    conn: Connection,
+    user_id: int,
+    start: datetime | None,
+    end: datetime | None,
+) -> list[Task]:
+    """The user's tasks overlapping ``start``..``end``, earliest first.
+
+    A None bound leaves that side open.
+    """
+    qry = """
+        SELECT * FROM task
+        WHERE user_id = %(user_id)s
+          AND (%(end)s::timestamptz IS NULL OR start_time < %(end)s)
+          AND (%(start)s::timestamptz IS NULL OR end_time > %(start)s)
+        ORDER BY start_time, id
+    """
+    params = {"user_id": user_id, "start": start, "end": end}
+    rows = conn.execute(qry, params).fetchall()
+    return [row_to_model(row) for row in rows]
+
 def get_future_tasks(conn: Connection, user_id: int) -> list[Task]:
-    """Return all future tasks"""
-    now = datetime.now(timezone.utc)
-    
-    rows = conn.execute(
-            "SELECT * FROM task WHERE user_id = ?", (user_id,)
-        ).fetchall()
-    
-    tasks = [
-            task
-            for task in (row_to_model(row) for row in rows)
-            if task.end_time > now
-        ]
-    
-    return sorted(tasks, key = lambda task: task.start_time)
+    """Return all tasks that have not ended yet, earliest first."""
+    return _overlapping(conn, user_id, datetime.now(timezone.utc), None)
 
 def get_next_week(conn: Connection, user_id: int) -> list[Task]:
-    """Return tasks overlapping the window from now to seven days out.
-
-    Filtering is done on parsed datetimes rather than on the stored ISO
-    text: rows may contain naive timestamps or different UTC offsets,
-    which do not sort chronologically as strings.
-    """
+    """Return tasks overlapping the window from now to seven days out."""
     now = datetime.now(timezone.utc)
-    end = now + timedelta(days = 7)
-
-    rows = conn.execute(
-        "SELECT * FROM task WHERE user_id = ?", (user_id,)
-    ).fetchall()
-
-    tasks = [
-        task
-        for task in (row_to_model(row) for row in rows)
-        if task.start_time < end and task.end_time > now
-    ]
-
-    return sorted(tasks, key = lambda task: task.start_time)
+    return _overlapping(conn, user_id, now, now + timedelta(days = 7))
 
 def get_previous_week(conn: Connection, user_id: int) -> list[Task]:
     """Return tasks overlapping the window from now to seven days ago."""
     now = datetime.now(timezone.utc)
-    start = now - timedelta(days = 7)
-
-    rows = conn.execute(
-            "SELECT * FROM task WHERE user_id = ?", (user_id,)
-        ).fetchall()
-    
-    tasks = [
-            task
-            for task in (row_to_model(row) for row in rows)
-            if task.start_time < now and task.end_time > start
-        ]
-
-    return sorted(tasks, key = lambda task: task.start_time)
+    return _overlapping(conn, user_id, now - timedelta(days = 7), now)
 
 def get_by_project(conn: Connection, user_id: int, project_id: int) -> list[Task]:
     """The user's tasks linked to this project, earliest first."""
-    qry = "select * from task where user_id = :user_id and project_id = :project_id"
+    qry = """
+        select * from task
+        where user_id = %(user_id)s and project_id = %(project_id)s
+        order by start_time, id
+    """
     params = {"user_id": user_id, "project_id": project_id}
     rows = conn.execute(qry, params).fetchall()
-    return sorted((row_to_model(row) for row in rows), key = lambda task: task.start_time)
+    return [row_to_model(row) for row in rows]
 
 def unlink_project(conn: Connection, user_id: int, project_id: int) -> int:
     """Detach the user's tasks from a project that is being deleted.
@@ -201,15 +156,15 @@ def unlink_project(conn: Connection, user_id: int, project_id: int) -> int:
     """
     qry = """
         UPDATE task
-        SET project_id = NULL, updated_at = :updated_at
-        WHERE user_id = :user_id AND project_id = :project_id
+        SET project_id = NULL, updated_at = %(updated_at)s
+        WHERE user_id = %(user_id)s AND project_id = %(project_id)s
     """
     params = {"user_id": user_id, "project_id": project_id, "updated_at": _updated_at(None)}
     return conn.execute(qry, params).rowcount
 
 def get_by_source(conn: Connection, user_id: int, source: str) -> Task | None:
     """The task imported from this Google event, or None."""
-    qry = "select * from task where user_id = :user_id and source = :source"
+    qry = "select * from task where user_id = %(user_id)s and source = %(source)s"
     params = {"user_id": user_id, "source": source}
     row = conn.execute(qry, params).fetchone()
     return row_to_model(row) if row else None
@@ -227,18 +182,20 @@ def create(
     ``timezone_name`` is the user's timezone, used to resolve any timestamp
     they left without an offset. See ``request_to_utc``. ``updated_at``
     defaults to now; see ``_updated_at``. ``source`` is set only by Google
-    sync, for a task imported from an event; see ``create_tables``. A
-    ``project_id`` must be one of the user's projects, or Missing is raised.
+    sync, for a task imported from an event. A ``project_id`` must be one
+    of the user's projects, or Missing is raised.
     """
     tz = resolve_timezone(timezone_name)
     task_list = []
 
     qry = """
         INSERT INTO task
-        (user_id, name, start_time, end_time,
+        (user_id, name, start_time, end_time, completed,
          priority, fixed, category, updated_at, source, project_id)
-        VALUES (:user_id, :name, :start_time, :end_time,
-                :priority, :fixed, :category, :updated_at, :source, :project_id)
+        VALUES (%(user_id)s, %(name)s, %(start_time)s, %(end_time)s, %(completed)s,
+                %(priority)s, %(fixed)s, %(category)s, %(updated_at)s, %(source)s,
+                %(project_id)s)
+        RETURNING id
     """
 
     for task in tasks:
@@ -250,7 +207,7 @@ def create(
         curs = conn.execute(qry, params)
 
         task_list.append(
-            Task(id=curs.lastrowid, **params)
+            Task(id=curs.fetchone()[0], **params)
         )
 
     return task_list
@@ -284,12 +241,12 @@ def modify(
     # Every write moves updated_at; Google sync reconciles on it.
     params["updated_at"] = _updated_at(updated_at)
 
-    fields = ", ".join(f"{key}=:{key}" for key in params)
+    fields = ", ".join(f"{key}=%({key})s" for key in params)
 
     qry = f"""
         UPDATE task
         SET {fields}
-        WHERE id=:id AND user_id=:user_id
+        WHERE id=%(id)s AND user_id=%(user_id)s
     """
 
     params["id"] = id
@@ -303,7 +260,7 @@ def modify(
     raise Missing(msg=f"Task {id} not found")
 
 def delete(conn: Connection, id: int, user_id: int) -> bool:
-    qry = "delete from task where id = :id and user_id = :user_id"
+    qry = "delete from task where id = %(id)s and user_id = %(user_id)s"
     params = {"id": id, "user_id" : user_id}
     curs = conn.execute(qry, params)
     if curs.rowcount != 1:
@@ -314,6 +271,6 @@ def count_tasks(conn: Connection, user_id: int) -> int:
     qry = """
         SELECT COUNT(*)
         FROM task
-        WHERE user_id = ?
+        WHERE user_id = %s
     """
     return conn.execute(qry, (user_id,)).fetchone()[0]

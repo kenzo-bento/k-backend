@@ -1,27 +1,13 @@
-from sqlite3 import Connection, IntegrityError
+from data import Connection, IntegrityError
 
 from model.profile import Profile, ProfileCreate, ProfileUpdate, ProfilerUpdate
-from data.user import _ensure_column
 from error import Duplicate, Missing
 from datetime import time
 
 
-def create_tables(conn: Connection) -> None:
-    # ``routine`` is the user's free-text preferences; ``model_notes`` is
-    # written by the weekly profiler and starts NULL. See model.profile.
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS profile (
-            user_id INTEGER PRIMARY KEY,
-            wake_time TEXT NOT NULL,
-            sleep_time TEXT NOT NULL,
-            focus_time TEXT NOT NULL,
-            focus_length INTEGER NOT NULL,
-            routine TEXT,
-            model_notes TEXT
-        )
-    """)
-    _ensure_column(conn, "profile", "routine", "routine TEXT")
-    _ensure_column(conn, "profile", "model_notes", "model_notes TEXT")
+# The schema lives in backend/migrations. ``routine`` is the user's
+# free-text preferences; ``model_notes`` is written by the weekly profiler
+# and starts NULL. See model.profile.
 
 
 def row_to_model(row: tuple) -> Profile:
@@ -64,7 +50,7 @@ def model_to_dict(profile: ProfileCreate | ProfileUpdate | ProfilerUpdate) -> di
 
 
 def get(conn: Connection, user_id: int) -> Profile:
-    qry = "select * from profile where user_id = :user_id"
+    qry = "select * from profile where user_id = %(user_id)s"
     row = conn.execute(qry, {"user_id" : user_id}).fetchone()
     if row:
         return row_to_model(row)
@@ -82,8 +68,8 @@ def create(profile: ProfileCreate, conn: Connection, user_id: int) -> Profile:
     qry = """
         INSERT INTO profile
         (user_id, wake_time, sleep_time, focus_time, focus_length, routine)
-        VALUES (:user_id, :wake_time, :sleep_time,
-                :focus_time, :focus_length, :routine)
+        VALUES (%(user_id)s, %(wake_time)s, %(sleep_time)s,
+                %(focus_time)s, %(focus_length)s, %(routine)s)
     """
 
     try:
@@ -104,12 +90,12 @@ def modify(
     if not params:
         raise ValueError("No fields provided to update")
 
-    fields = ", ".join(f"{key}=:{key}" for key in params)
+    fields = ", ".join(f"{key}=%({key})s" for key in params)
 
     qry = f"""
         UPDATE profile
         SET {fields}
-        WHERE user_id=:user_id
+        WHERE user_id=%(user_id)s
     """
 
     params["user_id"] = user_id
@@ -123,7 +109,7 @@ def modify(
 
 
 def delete(conn: Connection, user_id: int) -> bool:
-    qry = "delete from profile where user_id = :user_id"
+    qry = "delete from profile where user_id = %(user_id)s"
     curs = conn.execute(qry, {"user_id" : user_id})
     if curs.rowcount != 1:
         raise Missing(msg = "Profile not found")

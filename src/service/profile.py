@@ -1,4 +1,4 @@
-from sqlite3 import Connection
+from data import Connection
 
 from model.profile import Profile, ProfileUpdate, ProfileCreate
 import data.profile as data

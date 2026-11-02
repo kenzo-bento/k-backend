@@ -4,7 +4,7 @@ import secrets
 import threading
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from sqlite3 import Connection
+from data import Connection
 from typing import Any
 
 from google_auth_oauthlib.flow import Flow
@@ -327,6 +327,9 @@ def _get_credentials(conn: Connection, integration: dict) -> Credentials:
     try:
         refresh_token = _decrypt_token(integration["refresh_token"])
     except InvalidToken:
+        # Usually a changed GOOGLE_TOKEN_ENCRYPTION_KEY, which disconnects
+        # every user, so it is reported rather than handled quietly.
+        logger.exception("Could not decrypt the Google refresh token for user %s", user_id)
         refresh_token = None
 
     credentials = None
@@ -344,6 +347,7 @@ def _get_credentials(conn: Connection, integration: dict) -> Credentials:
         try:
             credentials.refresh(Request())
         except RefreshError:
+            logger.exception("Google refused to refresh the token for user %s", user_id)
             credentials = None
 
     if credentials is None:
@@ -778,7 +782,7 @@ def disconnect(conn: Connection, user_id: int) -> None:
             timeout=10,
         )
     except (InvalidToken, requests.RequestException):
-        pass
+        logger.warning("Could not revoke the Google token for user %s", user_id, exc_info=True)
 
 
 # --------------------------------------------------

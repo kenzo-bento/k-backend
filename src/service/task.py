@@ -1,4 +1,4 @@
-from sqlite3 import Connection
+from data import Connection
 
 from model.task import Task, TaskUpdate, TaskCreate
 import data.task as data

@@ -1,4 +1,3 @@
-import json
 from datetime import datetime, timezone
 
 import pytest
@@ -37,9 +36,9 @@ def test_model_to_dict_flattens_metrics_and_serialises_lists(evaluation):
     assert params["workload_distribution_score"] == 80
     assert params["preference_alignment_explanation"] == "scored 60"
     assert params["insufficient_evidence"] == 0
-    assert json.loads(params["strengths"]) == ["Kept meals free"]
-    assert json.loads(params["findings"])[0]["severity"] == "high"
-    assert json.loads(params["recurring_patterns"]) == []
+    assert params["strengths"].obj == ["Kept meals free"]
+    assert params["findings"].obj[0]["severity"] == "high"
+    assert params["recurring_patterns"].obj == []
 
 
 def test_every_metric_has_a_score_and_explanation(evaluation):
@@ -54,16 +53,16 @@ def test_create_stores_every_field(conn, user, evaluation):
     with conn:
         evaluation_id = evaluation_data.create(conn, user.user_id, evaluation)
 
-    cursor = conn.execute("select * from weekly_evaluation where id = ?", (evaluation_id,))
+    cursor = conn.execute("select * from weekly_evaluation where id = %s", (evaluation_id,))
     row = dict(zip([c[0] for c in cursor.description], cursor.fetchone()))
 
     assert row["user_id"] == user.user_id
-    assert datetime.fromisoformat(row["created_at"]) >= before
+    assert row["created_at"] >= before
     assert row["overall_score"] == 72.5
     assert row["behavioral_realism_score"] == 75
     assert row["confidence"] == 0.8
-    assert json.loads(row["weaknesses"]) == ["Friday overloaded"]
-    assert json.loads(row["findings"]) == evaluation.model_dump(mode="json")["findings"]
+    assert row["weaknesses"] == ["Friday overloaded"]
+    assert row["findings"] == evaluation.model_dump(mode="json")["findings"]
 
 
 def test_create_returns_increasing_ids(conn, user, evaluation):
@@ -73,10 +72,10 @@ def test_create_returns_increasing_ids(conn, user, evaluation):
     assert second > first
 
 
-def test_insufficient_evidence_is_stored_as_1(conn, user, evaluation):
+def test_insufficient_evidence_is_stored_as_true(conn, user, evaluation):
     flagged = evaluation.model_copy(update={"insufficient_evidence": True})
     with conn:
         evaluation_id = evaluation_data.create(conn, user.user_id, flagged)
-    stored = conn.execute("select insufficient_evidence from weekly_evaluation where id = ?",
+    stored = conn.execute("select insufficient_evidence from weekly_evaluation where id = %s",
                           (evaluation_id,)).fetchone()
-    assert stored == (1,)
+    assert stored == (True,)

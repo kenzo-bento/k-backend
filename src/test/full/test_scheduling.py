@@ -149,7 +149,7 @@ def test_manual_edit_and_delete(client, register, agents, conn):
 
     assert client.delete(f"/task/{essay['id']}", headers=headers).status_code == 200
     assert client.get(f"/task/{essay['id']}", headers=headers).status_code == 404
-    archived = conn.execute("select name from xtasks where id = ?", (essay["id"],)).fetchone()
+    archived = conn.execute("select name from xtasks where id = %s", (essay["id"],)).fetchone()
     assert archived == ("Essay draft",)
 
 

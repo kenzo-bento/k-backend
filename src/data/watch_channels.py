@@ -1,18 +1,9 @@
 from datetime import datetime, timezone
-from sqlite3 import Connection
+
+from data import Connection
 
 
-def create_tables(conn: Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS google_watch_channels (
-            user_id INTEGER PRIMARY KEY,
-            channel_id TEXT NOT NULL UNIQUE,
-            resource_id TEXT NOT NULL,
-            channel_token TEXT NOT NULL,
-            expiration INTEGER NOT NULL
-        )
-    """)
-
+# The schema lives in backend/migrations.
 
 def row_to_dict(row: tuple) -> dict:
     return {
@@ -29,7 +20,7 @@ def get_by_channel_id(conn: Connection, channel_id: str) -> dict | None:
     qry = """
         SELECT user_id, channel_id, resource_id, channel_token, expiration
         FROM google_watch_channels
-        WHERE channel_id = :channel_id
+        WHERE channel_id = %(channel_id)s
     """
     row = conn.execute(qry, {"channel_id": channel_id}).fetchone()
     return row_to_dict(row) if row else None
@@ -40,7 +31,7 @@ def get_by_user_id(conn: Connection, user_id: int) -> dict | None:
     qry = """
         SELECT user_id, channel_id, resource_id, channel_token, expiration
         FROM google_watch_channels
-        WHERE user_id = :user_id
+        WHERE user_id = %(user_id)s
     """
     row = conn.execute(qry, {"user_id": user_id}).fetchone()
     return row_to_dict(row) if row else None
@@ -57,7 +48,7 @@ def get_expiring(conn: Connection, before: datetime) -> list[dict]:
     qry = """
         SELECT user_id, channel_id, resource_id, channel_token, expiration
         FROM google_watch_channels
-        WHERE expiration < :before
+        WHERE expiration < %(before)s
         ORDER BY expiration
     """
     before_ms = int(before.timestamp() * 1000)
@@ -71,7 +62,7 @@ def delete(conn: Connection, user_id: int) -> bool:
     Returns False if there was none. This only forgets the channel: stopping
     it at Google is the service layer's job.
     """
-    qry = "DELETE FROM google_watch_channels WHERE user_id = :user_id"
+    qry = "DELETE FROM google_watch_channels WHERE user_id = %(user_id)s"
     curs = conn.execute(qry, {"user_id": user_id})
     return curs.rowcount == 1
 
@@ -93,8 +84,9 @@ def create(
     qry = """
         INSERT INTO google_watch_channels
         (user_id, channel_id, resource_id, channel_token, expiration)
-        VALUES (:user_id, :channel_id, :resource_id, :channel_token, :expiration)
-        ON CONFLICT(user_id) DO UPDATE SET
+        VALUES (%(user_id)s, %(channel_id)s, %(resource_id)s, %(channel_token)s,
+                %(expiration)s)
+        ON CONFLICT (user_id) DO UPDATE SET
             channel_id = excluded.channel_id,
             resource_id = excluded.resource_id,
             channel_token = excluded.channel_token,
@@ -110,4 +102,3 @@ def create(
     })
 
     return get_by_channel_id(conn, channel_id)
-
