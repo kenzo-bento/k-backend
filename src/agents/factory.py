@@ -76,21 +76,21 @@ def create_agent(
 
     if agent == "profiler":
         model_name = "claude-sonnet-5"
-    elif agent == "scheduler":
+    elif agent == "scheduler" or agent == "judge":
         model_name = "claude-opus-5"
     else:
         model_name = "claude-haiku-5-5"
 
     model = ChatAnthropic(model=model_name, api_key=api_key)
-
+    is_reviewer = agent == "reviewer"
     return create_deep_agent(
         model=model,
         system_prompt=system_prompt,
         tools=tools,
-        memory=memory or [],
+        memory=[] if is_reviewer else (memory or []),
         skills=skills or [],
-        backend=create_backend(),
-        store=store,
+        backend=StateBackend() if is_reviewer else create_backend(),
+        store=None if is_reviewer else store,
         context_schema=AgentContext,
         response_format=response_format
     )

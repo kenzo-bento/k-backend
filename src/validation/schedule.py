@@ -1,21 +1,20 @@
 """Deterministic hard-constraint checks for a proposed schedule.
 
 The scheduling agent proposes; this module decides -- with no model call
-and no randomness -- whether a proposal is allowed to continue. The
-overlap check is the gate: a proposal that double-books the user, or that
-moves a task the user pinned to a fixed time, is rejected and fed back to
-the agents instead of being reviewed or written.
+and no randomness -- whether a proposal is allowed to continue. A proposal
+that double-books the user, or moves a task the user pinned to a fixed
+time, is rejected and fed back to the agents instead of being written.
 
-These are the same overlap rules the scheduler sees through the
-``validate_schedule`` tool, applied to a ``ScheduleProposal`` object
-rather than to raw JSON arguments. Keep the two in step.
+These are the same rules the scheduler sees through the
+``validate_schedule`` tool, applied to a ``ScheduleProposal`` rather than
+to raw JSON arguments. Keep the two in step.
 
-Times are read the way the writer will read them: stored rows are UTC, and a
-proposal's times are the user's local wall clock. A validator that disagreed
-with the writer would wave through a proposal the writer then stores
-differently, so both go through ``data.task``.
+Times are read the way the writer reads them: stored rows are UTC, and a
+proposal's offset-less times are the user's local wall clock. Both go
+through ``data.task`` so the validator and the writer cannot disagree.
 """
 
+from dataclasses import dataclass
 from datetime import datetime
 
 from pydantic import BaseModel, Field
@@ -33,13 +32,23 @@ class ValidationResult(BaseModel):
     issues: list[str] = Field(default_factory=list)
 
 
-def _overlaps(
-    a_start: datetime,
-    a_end: datetime,
-    b_start: datetime,
-    b_end: datetime,
-) -> bool:
-    return a_start < b_end and a_end > b_start
+@dataclass
+class Slot:
+    """A task's time range as UTC instants, plus what the checks need."""
+
+    label: str
+    start: datetime
+    end: datetime
+    fixed: bool
+    completed: bool = False
+
+    def overlaps(self, other: "Slot") -> bool:
+        # Back-to-back tasks (one ends exactly when the next starts) are fine.
+        return self.start < other.end and self.end > other.start
+
+    @property
+    def kind(self) -> str:
+        return "fixed commitment" if self.fixed else "task"
 
 
 async def validate_proposal(
@@ -62,105 +71,92 @@ async def validate_proposal(
 
     conn = get_db()
     try:
-        existing = get_all(conn, user_id)
+        stored = get_all(conn, user_id)
     finally:
         conn.close()
 
-    # Working copy of the user's tasks, with the proposal's updates applied.
-    rows = {
-        task.id: {
-            "id": task.id,
-            "name": task.name,
-            "start": stored_to_utc(task.start_time),
-            "end": stored_to_utc(task.end_time),
-            "completed": task.completed,
-            "fixed": task.fixed,
-        }
-        for task in existing
+    # The user's tasks as they will be once the proposal's updates land.
+    existing = {
+        task.id: Slot(
+            label=f"task {task.id}",
+            start=stored_to_utc(task.start_time),
+            end=stored_to_utc(task.end_time),
+            fixed=task.fixed,
+            completed=task.completed,
+        )
+        for task in stored
     }
 
-    touched: set[int] = set()
+    moved: list[int] = []  # ids of updated tasks, in proposal order
 
     for update in proposal.updates:
-        row = rows.get(update.id)
-
-        if row is None:
+        slot = existing.get(update.id)
+        if slot is None:
             issues.append(f"update targets unknown task id {update.id}")
             continue
-
-        if update.id in touched:
+        if update.id in moved:
             issues.append(f"multiple updates target task {update.id}")
+        else:
+            moved.append(update.id)
 
-        touched.add(update.id)
-
-        was_fixed = row["fixed"]
-        previous_start, previous_end = row["start"], row["end"]
+        was_fixed = slot.fixed
+        old_times = (slot.start, slot.end)
 
         if update.start_time is not None:
-            row["start"] = request_to_utc(update.start_time, tz)
+            slot.start = request_to_utc(update.start_time, tz)
         if update.end_time is not None:
-            row["end"] = request_to_utc(update.end_time, tz)
+            slot.end = request_to_utc(update.end_time, tz)
         if update.completed is not None:
-            row["completed"] = update.completed
+            slot.completed = update.completed
+        slot.fixed = update.fixed
 
-        if row["end"] <= row["start"]:
+        if slot.end <= slot.start:
             issues.append(f"task {update.id} would end at or before it starts")
 
-        # A fixed task stays at the time the user asked for; an update may
-        # not un-fix it in order to move it either.
-        if (
-            was_fixed or update.fixed
-        ) and (
-            row["start"] != previous_start or row["end"] != previous_end
-        ):
+        # A fixed task stays at the time the user asked for, and an update
+        # may not un-fix it in order to move it either.
+        if (was_fixed or slot.fixed) and (slot.start, slot.end) != old_times:
             issues.append(
-                f"task {update.id} is fixed and must keep the time the "
-                "user asked for"
+                f"task {update.id} is fixed and must keep the time the user asked for"
             )
 
-    busy = [
-        (row["start"], row["end"], row["id"], row["fixed"])
-        for row in rows.values()
-        if not row["completed"]
+    active = {task_id: slot for task_id, slot in existing.items() if not slot.completed}
+
+    new = [
+        Slot(
+            label=f"new task[{index}] ({task.name})",
+            start=request_to_utc(task.start_time, tz),
+            end=request_to_utc(task.end_time, tz),
+            fixed=task.fixed,
+        )
+        for index, task in enumerate(proposal.tasks)
     ]
 
-    # Each new task against the user's tasks as they will be after updates.
-    for index, task in enumerate(proposal.tasks):
-        start = request_to_utc(task.start_time, tz)
-        end = request_to_utc(task.end_time, tz)
-        label = f"new task[{index}] ({task.name})"
-
-        for busy_start, busy_end, busy_id, busy_fixed in busy:
-            if _overlaps(start, end, busy_start, busy_end):
-                kind = "fixed commitment" if busy_fixed else "task"
-                issues.append(f"{label} overlaps {kind} {busy_id}")
+    # New tasks against the user's tasks after updates.
+    for slot in new:
+        for other_id, other in active.items():
+            if slot.overlaps(other):
+                issues.append(f"{slot.label} overlaps {other.kind} {other_id}")
 
     # New tasks against each other.
-    for i in range(len(proposal.tasks)):
-        for j in range(i + 1, len(proposal.tasks)):
-            if _overlaps(
-                request_to_utc(proposal.tasks[i].start_time, tz),
-                request_to_utc(proposal.tasks[i].end_time, tz),
-                request_to_utc(proposal.tasks[j].start_time, tz),
-                request_to_utc(proposal.tasks[j].end_time, tz),
-            ):
+    for i, slot in enumerate(new):
+        for j in range(i + 1, len(new)):
+            if slot.overlaps(new[j]):
                 issues.append(f"new task[{i}] overlaps new task[{j}]")
 
-    # An update can move a task into another task.
-    for task_id in touched:
-        row = rows[task_id]
+    # Moved tasks against every other task. Each colliding pair is reported
+    # once, even when both tasks in it were moved.
+    reported: set[frozenset[int]] = set()
 
-        if row["completed"]:
+    for task_id in moved:
+        slot = active.get(task_id)
+        if slot is None:
             continue
-
-        for other in rows.values():
-            if other["id"] == task_id or other["completed"]:
+        for other_id, other in active.items():
+            pair = frozenset((task_id, other_id))
+            if other_id == task_id or pair in reported or not slot.overlaps(other):
                 continue
-
-            if _overlaps(row["start"], row["end"], other["start"], other["end"]):
-                kind = "fixed commitment" if other["fixed"] else "task"
-                issues.append(
-                    f"task {task_id} would overlap {kind} {other['id']}"
-                )
+            reported.add(pair)
+            issues.append(f"task {task_id} would overlap {other.kind} {other_id}")
 
     return ValidationResult(valid=not issues, issues=issues)

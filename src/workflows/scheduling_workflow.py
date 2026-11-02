@@ -6,7 +6,7 @@ async def run_scheduler(user_id, characterized, profile_summary, feedback, tz_na
     User's characterized request:
     {to_json(characterized)}
 
-    Current behavioral profile findings:
+    Current behavioral profile:
     {profile_summary}
 
     Feedback from previous review attempts:

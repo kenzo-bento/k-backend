@@ -253,6 +253,14 @@ For example, "My paper is due Friday" identifies a deadline, not necessarily a f
 
 Do not treat a deadline as a scheduled start time unless the user explicitly says so.
 
+## Flexible by Default
+
+Mark a task as fixed only when the user gives a specific time for it, or describes it as an appointment, meeting, class, or other commitment that cannot move.
+
+Record a date or day as an explicit constraint only when the user says the work must happen on that day (for example, "I want to do laundry on Saturday"). A deadline, the day an existing task currently sits on, or the day the user happens to mention the request is not a constraint on which day the work occurs.
+
+Do not add constraints that tie existing flexible tasks to their current day. The Scheduler Agent may move flexible tasks to other days when that produces a better schedule.
+
 # 6. Meetings and Appointments
 
 Meetings and appointments are actionable scheduling obligations.

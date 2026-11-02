@@ -1,7 +1,9 @@
+import data.profile as profile_data
+from data import get_db
+from error import Missing
 from schemas.characterized_request import CharacterizedRequest
 from schemas.review import ReviewResult
 from schemas.schedule import ScheduleProposal
-from workflows.profiling_workflow import run_profiler
 from workflows.characterizing_workflow import run_characterizer
 from workflows.reviewing_workflow import run_reviewer
 from workflows.scheduling_workflow import run_scheduler
@@ -19,13 +21,14 @@ async def generate_schedule(
     validate_proposal,
 ) -> ScheduleProposal:
     """
-    Run characterizer -> profiler -> scheduler -> reviewer.
+    Run characterizer -> scheduler -> reviewer.
 
-    Every attempt re-runs the characterizer and the profiler with the
-    accumulated feedback, so a rejected proposal is reinterpreted from
-    scratch instead of being patched. A proposal is returned as soon as
-    the reviewer approves it; if no attempt is approved, the most recent
-    proposal is returned anyway.
+    Every attempt re-runs the characterizer with the accumulated feedback,
+    so a rejected proposal is reinterpreted from scratch instead of being
+    patched. The user's stored profile is read once and given to the
+    scheduler and the reviewer on every attempt. A proposal is returned as
+    soon as the reviewer approves it; if no attempt is approved, the most
+    recent proposal is returned anyway.
 
     ``timezone`` is the user's zone. Every agent is told it and every
     agent call carries it in its context, so the tools plan in the user's
@@ -35,6 +38,16 @@ async def generate_schedule(
     tz_name = timezone or "UTC"
     feedback: list[str] = []
     latest: ScheduleProposal | None = None
+
+    # The stored profile does not change between attempts, so it is read
+    # once, on a short-lived connection that is closed before any agent runs.
+    conn = get_db()
+    try:
+        profile = to_json(profile_data.get(conn, user_id))
+    except Missing:
+        profile = "No profile recorded."
+    finally:
+        conn.close()
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         # 1. Characterize the request. Feedback from a failed attempt is
@@ -51,16 +64,8 @@ async def generate_schedule(
             ]
             continue
 
-        # 2. Profile the user on every attempt.
-        profile_summary = await run_profiler(
-            user_id=user_id,
-            user_prompt=user_prompt,
-            timezone=tz_name,
-            feedback=feedback or None,
-        )
-
-        # 3. Ask the scheduler to propose changes.
-        proposal = await run_scheduler(user_id, characterized, profile_summary, feedback, tz_name)
+        # 2. Ask the scheduler to propose changes, using the stored profile.
+        proposal = await run_scheduler(user_id, characterized, profile, feedback, tz_name)
 
         if not isinstance(proposal, ScheduleProposal):
             feedback = [
@@ -76,7 +81,7 @@ async def generate_schedule(
         # attempt is ever approved.
         latest = proposal
 
-        # 4. Independently validate before requesting review.
+        # 3. Independently validate before requesting review.
         # This validator must be deterministic Python, not an LLM.
         validation = await validate_proposal(
             user_id=user_id,
@@ -92,9 +97,9 @@ async def generate_schedule(
             ]
             continue
 
-        # 5. Ask the reviewer to assess the proposed changes.
-        review = await run_reviewer(user_prompt, profile_summary, proposal, feedback, user_id, tz_name)
-        
+        # 4. Ask the reviewer to assess the proposed changes.
+        review = await run_reviewer(user_prompt, profile, proposal, feedback, user_id, tz_name)
+
         if not isinstance(review, ReviewResult):
             feedback = [
                 *feedback,
@@ -103,14 +108,14 @@ async def generate_schedule(
             ]
             continue
 
-        # 6. Accept only when review and hard constraints pass.
+        # 5. Accept only when review and hard constraints pass.
         if (
             review.approved
             and not review.hard_constraint_violations
         ):
             return proposal
 
-        # 7. Feed specific feedback to ALL agents on the next iteration,
+        # 6. Feed specific feedback to ALL agents on the next iteration,
         #    characterization included.
         feedback = [
             *feedback,

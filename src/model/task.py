@@ -9,6 +9,7 @@ class TaskCreate(BaseModel):
     priority: int
     fixed: bool
     category: Literal["work", "personal"]
+    project_id: int | None = None
 
     @model_validator(mode="after")
     def validate_time_range(self):
@@ -28,9 +29,10 @@ class TaskUpdate(BaseModel):
     start_time: datetime | None = None
     end_time: datetime | None = None
     completed: bool | None = None
-    priority: int
+    priority: int | None = None
     fixed: bool
-    category: Literal["work", "personal"]
+    category: Literal["work", "personal"] | None = None
+    project_id: int | None = None
 
 
 class InternalTaskUpdate(BaseModel):
@@ -39,9 +41,10 @@ class InternalTaskUpdate(BaseModel):
     start_time: datetime | None = None
     end_time: datetime | None = None
     completed: bool | None = None
-    priority: int
+    priority: int | None = None
     fixed: bool
-    category: Literal["work", "personal"]
+    category: Literal["work", "personal"] | None = None
+    project_id : int | None = None
 
 
 class Task(BaseModel):
@@ -53,6 +56,10 @@ class Task(BaseModel):
     priority: int
     fixed: bool
     category: Literal["work", "personal"]
+    updated_at: datetime
+    # Google event ID the task was imported from; None if created in K.
+    source: str | None = None
+    project_id : int | None = None
 
     @model_validator(mode="after")
     def validate_time_range(self):

@@ -55,12 +55,12 @@ def db() -> Iterator[Connection]:
 
 def init_db() -> None:
     """Create the schema once, on a dedicated connection."""
-    from data import task, user
+    from data import integration, profile, task, user, watch_channels, mapping, xtasks, evaluation, project, progress, habit
 
     conn = get_db()
 
     try:
-        for module in (user, task):
+        for module in (user, task, profile, integration, watch_channels, mapping, xtasks, evaluation, project, progress, habit):
             module.create_tables(conn)
         conn.commit()
     finally:

@@ -1,26 +1,95 @@
+"""Deterministic scheduling tools for the scheduler and reviewer agents.
+
+Stored task times are UTC. Proposed times without an offset are the user's
+local wall clock, read in the timezone from ``AgentContext``. Everything is
+compared as UTC instants internally and reported back in the user's zone.
+"""
+
 from collections import defaultdict
-from datetime import datetime, time, timedelta, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from typing import TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from langchain.tools import ToolRuntime, tool
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
-from model.task import InternalTaskUpdate, Task, TaskCreate
 from agents.factory import AgentContext
 from data import get_db
 from data.task import get_all, request_to_utc, stored_to_utc
 from helper.time import utc_offset_label
+from model.task import InternalTaskUpdate, Task, TaskCreate
 
 
 # Priority uses a 1-5 scale where 5 is the highest priority.
 PRIORITY_MIN = 1
 PRIORITY_MAX = 5
 
+M = TypeVar("M", bound=BaseModel)
+
+
+@dataclass
+class Slot:
+    """A task's working state as UTC instants."""
+
+    id: int | None  # None for a proposed new task
+    name: str
+    start: datetime
+    end: datetime
+    completed: bool
+    priority: int
+    fixed: bool
+    category: str
+
+    @classmethod
+    def from_task(cls, task: Task) -> "Slot":
+        return cls(
+            id=task.id,
+            name=task.name,
+            start=stored_to_utc(task.start_time),
+            end=stored_to_utc(task.end_time),
+            completed=task.completed,
+            priority=task.priority,
+            fixed=task.fixed,
+            category=task.category,
+        )
+
+    @classmethod
+    def from_new(cls, task: TaskCreate, tz: ZoneInfo) -> "Slot":
+        return cls(
+            id=None,
+            name=task.name,
+            start=request_to_utc(task.start_time, tz),
+            end=request_to_utc(task.end_time, tz),
+            completed=False,
+            priority=task.priority,
+            fixed=task.fixed,
+            category=task.category,
+        )
+
+    def overlaps(self, other: "Slot") -> bool:
+        return self.start < other.end and self.end > other.start
+
+
+@dataclass
+class Proposal:
+    """A parsed proposal applied on top of the user's stored tasks."""
+
+    tz: ZoneInfo
+    new: list[Slot]
+    updates: list[InternalTaskUpdate]
+    existing: dict[int, Slot]  # stored tasks by id, with updates applied
+    stored_count: int
+    issues: list[str]
+
+
+# --- context and storage ---------------------------------------------------
+
 
 def _timezone(runtime: ToolRuntime[AgentContext]) -> ZoneInfo:
-    """Read the user's timezone from the injected agent context.
+    """Read the user's timezone from the agent context.
 
-    There is deliberately no default. A missing or unusable value fails instead.
+    There is deliberately no default: a missing or unknown value fails.
     """
     context = runtime.context
     value = (
@@ -28,211 +97,172 @@ def _timezone(runtime: ToolRuntime[AgentContext]) -> ZoneInfo:
         if isinstance(context, dict)
         else getattr(context, "timezone", None)
     )
-
     if not value:
-        raise ValueError(
-            "Schedule tools require a timezone in AgentContext."
-        )
+        raise ValueError("Schedule tools require a timezone in AgentContext.")
 
     try:
         return ZoneInfo(value)
     except (ZoneInfoNotFoundError, ValueError):
-        raise ValueError(
-            f"AgentContext timezone {value!r} is not a known IANA name."
-        )
+        raise ValueError(f"AgentContext timezone {value!r} is not a known IANA name.")
 
 
 def _load_tasks(runtime: ToolRuntime[AgentContext]) -> list[Task]:
     """Read the user's tasks on a short-lived connection."""
     conn = get_db()
     try:
-        return get_all(conn, int(runtime.context['user_id']))
+        return get_all(conn, int(runtime.context["user_id"]))
     finally:
         conn.close()
 
 
-def _overlaps(
-    a_start: datetime,
-    a_end: datetime,
-    b_start: datetime,
-    b_end: datetime,
-) -> bool:
-    return a_start < b_end and a_end > b_start
+# --- proposal parsing ------------------------------------------------------
 
 
 def _describe(error: Exception) -> str:
-    """Render a validation error as one compact, readable line."""
+    """Render a validation error as one compact line."""
     if isinstance(error, ValidationError):
         return "; ".join(
             f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
             for item in error.errors()
         )
-
     return str(error)
 
 
-def _parse_tasks(
-    raw_tasks: list[dict] | None,
-) -> tuple[list[TaskCreate], list[str]]:
-    parsed: list[TaskCreate] = []
+def _parse(
+    model: type[M], raws: list[dict] | None, label: str
+) -> tuple[list[M], list[str]]:
+    """Parse each raw dict into ``model``, collecting one issue per failure."""
+    parsed: list[M] = []
     issues: list[str] = []
 
-    for index, raw in enumerate(raw_tasks or []):
+    for index, raw in enumerate(raws or []):
         try:
-            parsed.append(TaskCreate(**raw))
+            parsed.append(model(**raw))
         except (ValidationError, TypeError) as error:
-            issues.append(f"new task[{index}] is invalid: {_describe(error)}")
+            issues.append(f"{label}[{index}] is invalid: {_describe(error)}")
 
     return parsed, issues
 
 
-def _parse_updates(
-    raw_updates: list[dict] | None,
-) -> tuple[list[InternalTaskUpdate], list[str]]:
-    parsed: list[InternalTaskUpdate] = []
-    issues: list[str] = []
-
-    for index, raw in enumerate(raw_updates or []):
-        try:
-            parsed.append(InternalTaskUpdate(**raw))
-        except (ValidationError, TypeError) as error:
-            issues.append(f"update[{index}] is invalid: {_describe(error)}")
-
-    return parsed, issues
+def _priority_issue(label: str, priority: int | None) -> str | None:
+    if priority is None or PRIORITY_MIN <= priority <= PRIORITY_MAX:
+        return None
+    return f"{label} priority {priority} is outside {PRIORITY_MIN}-{PRIORITY_MAX}"
 
 
-def _priority_issues(
-    tasks: list[TaskCreate],
+def _apply_updates(
+    existing: dict[int, Slot],
     updates: list[InternalTaskUpdate],
+    tz: ZoneInfo,
 ) -> list[str]:
-    """Flag priorities that fall outside the 1-5 scale."""
+    """Apply updates to ``existing`` in place and return any issues.
+
+    Fields left as None keep their stored value; ``fixed`` is always set.
+    """
     issues: list[str] = []
+    seen: set[int] = set()
 
-    for index, task in enumerate(tasks):
-        if not PRIORITY_MIN <= task.priority <= PRIORITY_MAX:
-            issues.append(
-                f"new task[{index}] priority {task.priority} is outside "
-                f"{PRIORITY_MIN}-{PRIORITY_MAX}"
-            )
+    for update in updates:
+        slot = existing.get(update.id)
+        if slot is None:
+            issues.append(f"update targets unknown task id {update.id}")
+            continue
+        if update.id in seen:
+            issues.append(f"multiple updates target task {update.id}")
+        seen.add(update.id)
 
-    for index, update in enumerate(updates):
-        if not PRIORITY_MIN <= update.priority <= PRIORITY_MAX:
+        was_fixed = slot.fixed
+        old_times = (slot.start, slot.end)
+
+        if update.name is not None:
+            slot.name = update.name
+        if update.start_time is not None:
+            slot.start = request_to_utc(update.start_time, tz)
+        if update.end_time is not None:
+            slot.end = request_to_utc(update.end_time, tz)
+        if update.completed is not None:
+            slot.completed = update.completed
+        if update.priority is not None:
+            slot.priority = update.priority
+        if update.category is not None:
+            slot.category = update.category
+        slot.fixed = update.fixed
+
+        if (was_fixed or slot.fixed) and (slot.start, slot.end) != old_times:
             issues.append(
-                f"update[{index}] priority {update.priority} is outside "
-                f"{PRIORITY_MIN}-{PRIORITY_MAX}"
+                f"task {update.id} is fixed and must keep the time the user asked for"
             )
+        if slot.end <= slot.start:
+            issues.append(f"task {update.id} would end at or before it starts")
 
     return issues
 
 
-def _project(
-    tasks: list[Task],
-    updates: list[InternalTaskUpdate],
-    tz: ZoneInfo,
-) -> tuple[dict[int, dict], list[str]]:
-    """Apply updates to existing tasks and return working rows by id.
+def _build_proposal(
+    runtime: ToolRuntime[AgentContext],
+    raw_tasks: list[dict] | None,
+    raw_updates: list[dict] | None,
+) -> Proposal:
+    """Parse a proposal, check its priorities, and apply it to stored tasks."""
+    tz = _timezone(runtime)
 
-    Updates always carry every field of the task model, so applying one
-    replaces the corresponding values on the target task. Stored times are
-    UTC; update times are read in the user's ``tz``.
-    """
-    rows = {
-        task.id: {
-            "id": task.id,
-            "name": task.name,
-            "start": stored_to_utc(task.start_time),
-            "end": stored_to_utc(task.end_time),
-            "completed": task.completed,
-            "priority": task.priority,
-            "fixed": task.fixed,
-            "category": task.category,
-        }
-        for task in tasks
-    }
+    new_tasks, issues = _parse(TaskCreate, raw_tasks, "new task")
+    updates, update_issues = _parse(InternalTaskUpdate, raw_updates, "update")
+    issues += update_issues
 
-    issues: list[str] = []
-    touched: set[int] = set()
+    issues += filter(None, [
+        *(_priority_issue(f"new task[{i}]", t.priority) for i, t in enumerate(new_tasks)),
+        *(_priority_issue(f"update[{i}]", u.priority) for i, u in enumerate(updates)),
+    ])
 
-    for update in updates:
-        row = rows.get(update.id)
+    stored = _load_tasks(runtime)
+    existing = {task.id: Slot.from_task(task) for task in stored}
+    issues += _apply_updates(existing, updates, tz)
 
-        if row is None:
-            issues.append(f"update targets unknown task id {update.id}")
-            continue
-
-        if update.id in touched:
-            issues.append(f"multiple updates target task {update.id}")
-
-        touched.add(update.id)
-
-        was_fixed = row["fixed"]
-        previous_start, previous_end = row["start"], row["end"]
-
-        if update.name is not None:
-            row["name"] = update.name
-        if update.start_time is not None:
-            row["start"] = request_to_utc(update.start_time, tz)
-        if update.end_time is not None:
-            row["end"] = request_to_utc(update.end_time, tz)
-        if update.completed is not None:
-            row["completed"] = update.completed
-
-        row["priority"] = update.priority
-        row["fixed"] = update.fixed
-        row["category"] = update.category
-
-        if (was_fixed or update.fixed) and (
-            row["start"] != previous_start or row["end"] != previous_end
-        ):
-            issues.append(
-                f"task {update.id} is fixed and must keep the time the "
-                "user asked for"
-            )
-
-        if row["end"] <= row["start"]:
-            issues.append(f"task {update.id} would end at or before it starts")
-
-    return rows, issues
+    return Proposal(
+        tz=tz,
+        new=[Slot.from_new(task, tz) for task in new_tasks],
+        updates=updates,
+        existing=existing,
+        stored_count=len(stored),
+        issues=issues,
+    )
 
 
-def _day_boundary(day, hour: int, tz: ZoneInfo) -> datetime:
-    """UTC instant for ``hour`` on local ``day``; 24 means next midnight."""
+# --- availability ----------------------------------------------------------
+
+
+def _local_hour(day: date, hour: int, tz: ZoneInfo) -> datetime:
+    """UTC instant for ``hour`` on local ``day``; 24 means the next midnight."""
     if hour == 24:
-        day = day + timedelta(days=1)
-        hour = 0
-
+        day, hour = day + timedelta(days=1), 0
     return datetime.combine(day, time(hour), tzinfo=tz).astimezone(timezone.utc)
 
 
-def _free_intervals(
+def _free_gaps(
     busy: list[tuple[datetime, datetime]],
     start: datetime,
     end: datetime,
-    min_minutes: int,
+    min_length: timedelta,
 ) -> list[tuple[datetime, datetime]]:
-    """Return gaps in [start, end) that no busy interval covers."""
-    cuts = sorted(
-        (max(b_start, start), min(b_end, end))
-        for b_start, b_end in busy
-        if b_start < end and b_end > start
-    )
-
-    free: list[tuple[datetime, datetime]] = []
+    """Gaps of at least ``min_length`` in [start, end) that no busy interval covers."""
+    gaps: list[tuple[datetime, datetime]] = []
     cursor = start
 
-    for cut_start, cut_end in cuts:
-        if cut_start > cursor:
-            free.append((cursor, cut_start))
-        cursor = max(cursor, cut_end)
+    for busy_start, busy_end in sorted(busy):
+        if busy_end <= cursor or busy_start >= end:
+            continue
+        if busy_start > cursor:
+            gaps.append((cursor, busy_start))
+        cursor = max(cursor, busy_end)
 
     if cursor < end:
-        free.append((cursor, end))
+        gaps.append((cursor, end))
 
-    return [
-        (gap_start, gap_end)
-        for gap_start, gap_end in free
-        if gap_end - gap_start >= timedelta(minutes=min_minutes)
-    ]
+    return [(a, b) for a, b in gaps if b - a >= min_length]
+
+
+# --- tools -----------------------------------------------------------------
 
 
 @tool
@@ -271,28 +301,21 @@ def get_available_slots(
     now = datetime.now(timezone.utc)
     horizon = now + timedelta(days=days)
 
-    tasks = _load_tasks(runtime)
     busy = [
-        (
-            max(stored_to_utc(task.start_time), now),
-            min(stored_to_utc(task.end_time), horizon),
-        )
-        for task in tasks
-        if not task.completed
-        and stored_to_utc(task.start_time) < horizon
-        and stored_to_utc(task.end_time) > now
+        (max(slot.start, now), min(slot.end, horizon))
+        for slot in map(Slot.from_task, _load_tasks(runtime))
+        if not slot.completed and slot.start < horizon and slot.end > now
     ]
 
     slots: list[tuple[datetime, datetime]] = []
     day = now.astimezone(tz).date()
+    last_day = horizon.astimezone(tz).date()
 
-    while day <= horizon.astimezone(tz).date():
-        window_start = max(_day_boundary(day, day_start_hour, tz), now)
-        window_end = min(_day_boundary(day, day_end_hour, tz), horizon)
-
+    while day <= last_day:
+        window_start = max(_local_hour(day, day_start_hour, tz), now)
+        window_end = min(_local_hour(day, day_end_hour, tz), horizon)
         if window_start < window_end:
-            slots.extend(_free_intervals(busy, window_start, window_end, min_minutes))
-
+            slots += _free_gaps(busy, window_start, window_end, timedelta(minutes=min_minutes))
         day += timedelta(days=1)
 
     return {
@@ -306,11 +329,11 @@ def get_available_slots(
         "busy_tasks": len(busy),
         "slots": [
             {
-                "start": slot_start.astimezone(tz).isoformat(),
-                "end": slot_end.astimezone(tz).isoformat(),
-                "minutes": int((slot_end - slot_start).total_seconds() // 60),
+                "start": start.astimezone(tz).isoformat(),
+                "end": end.astimezone(tz).isoformat(),
+                "minutes": int((end - start).total_seconds() // 60),
             }
-            for slot_start, slot_end in slots
+            for start, end in slots
         ],
     }
 
@@ -347,84 +370,59 @@ def validate_schedule(
     if days < 1:
         raise ValueError("days must be at least 1")
 
-    parsed_tasks, issues = _parse_tasks(tasks)
-    parsed_updates, update_issues = _parse_updates(updates)
-    issues.extend(update_issues)
-    issues.extend(_priority_issues(parsed_tasks, parsed_updates))
-
-    tz = _timezone(runtime)
-    tasks_in_db = _load_tasks(runtime)
-    rows, projection_issues = _project(tasks_in_db, parsed_updates, tz)
-    issues.extend(projection_issues)
+    proposal = _build_proposal(runtime, tasks, updates)
+    issues = proposal.issues
+    warnings: list[str] = []
 
     now = datetime.now(timezone.utc)
     horizon = now + timedelta(days=days)
+    active = [slot for slot in proposal.existing.values() if not slot.completed]
 
-    busy = [
-        (row["start"], row["end"], row["id"], row["fixed"])
-        for row in rows.values()
-        if not row["completed"]
-    ]
+    # New tasks against the window and against existing tasks.
+    for index, new in enumerate(proposal.new):
+        label = f"new task[{index}] ({new.name})"
 
-    warnings: list[str] = []
-
-    for index, task in enumerate(parsed_tasks):
-        start = request_to_utc(task.start_time, tz)
-        end = request_to_utc(task.end_time, tz)
-        label = f"new task[{index}] ({task.name})"
-
-        if start < now:
+        if new.start < now:
             warnings.append(f"{label} starts in the past")
-        if start >= horizon or end > horizon:
+        if new.end > horizon:
             issues.append(f"{label} falls outside the {days}-day planning window")
 
-        for busy_start, busy_end, busy_id, busy_fixed in busy:
-            if _overlaps(start, end, busy_start, busy_end):
-                if busy_fixed:
-                    issues.append(
-                        f"{label} overlaps fixed commitment task {busy_id}"
-                    )
-                else:
-                    issues.append(
-                        f"{label} overlaps task {busy_id}; move that task "
-                        "with an update or reschedule the new task"
-                    )
+        for slot in active:
+            if not new.overlaps(slot):
+                continue
+            if slot.fixed:
+                issues.append(f"{label} overlaps fixed commitment task {slot.id}")
+            else:
+                issues.append(
+                    f"{label} overlaps task {slot.id}; move that task "
+                    "with an update or reschedule the new task"
+                )
 
-    for i in range(len(parsed_tasks)):
-        for j in range(i + 1, len(parsed_tasks)):
-            if _overlaps(
-                request_to_utc(parsed_tasks[i].start_time, tz),
-                request_to_utc(parsed_tasks[i].end_time, tz),
-                request_to_utc(parsed_tasks[j].start_time, tz),
-                request_to_utc(parsed_tasks[j].end_time, tz),
-            ):
+    # New tasks against each other.
+    for i, first in enumerate(proposal.new):
+        for j in range(i + 1, len(proposal.new)):
+            if first.overlaps(proposal.new[j]):
                 issues.append(f"new task[{i}] overlaps new task[{j}]")
 
-    updated_ids = {update.id for update in parsed_updates if update.id in rows}
-
+    # Updated tasks against every other existing task.
+    updated_ids = {u.id for u in proposal.updates if u.id in proposal.existing}
     for task_id in updated_ids:
-        row = rows[task_id]
-
-        if row["completed"]:
+        moved = proposal.existing[task_id]
+        if moved.completed:
             continue
-
-        for other in rows.values():
-            if other["id"] == task_id or other["completed"]:
-                continue
-            if _overlaps(row["start"], row["end"], other["start"], other["end"]):
-                kind = "fixed commitment" if other["fixed"] else "task"
-                issues.append(
-                    f"task {task_id} would overlap {kind} {other['id']}"
-                )
+        for other in active:
+            if other.id != task_id and moved.overlaps(other):
+                kind = "fixed commitment" if other.fixed else "task"
+                issues.append(f"task {task_id} would overlap {kind} {other.id}")
 
     return {
         "valid": not issues,
         "issues": issues,
         "warnings": warnings,
         "checked": {
-            "new_tasks": len(parsed_tasks),
-            "updates": len(parsed_updates),
-            "existing_tasks": len(tasks_in_db),
+            "new_tasks": len(proposal.new),
+            "updates": len(proposal.updates),
+            "existing_tasks": proposal.stored_count,
         },
     }
 
@@ -455,120 +453,66 @@ def score_schedule(
     or a reference to an unknown task id) scores 0, since its quality is
     meaningless until it is valid.
     """
-    parsed_tasks, issues = _parse_tasks(tasks)
-    parsed_updates, update_issues = _parse_updates(updates)
-    issues.extend(update_issues)
-    issues.extend(_priority_issues(parsed_tasks, parsed_updates))
+    proposal = _build_proposal(runtime, tasks, updates)
 
-    tz = _timezone(runtime)
-    tasks_in_db = _load_tasks(runtime)
-    rows, projection_issues = _project(tasks_in_db, parsed_updates, tz)
-    issues.extend(projection_issues)
-
-    if issues:
+    if proposal.issues:
         return {
             "score": 0,
             "breakdown": {},
-            "notes": ["Proposal is not feasible, so it cannot be scored:", *issues],
+            "notes": ["Proposal is not feasible, so it cannot be scored:", *proposal.issues],
             "tasks_evaluated": 0,
             "days_covered": 0,
         }
 
-    intervals = [
-        {
-            "start": row["start"],
-            "end": row["end"],
-            "priority": row["priority"],
-            "fixed": row["fixed"],
-        }
-        for row in rows.values()
-        if not row["completed"]
-    ]
-    intervals.extend(
-        {
-            "start": request_to_utc(task.start_time, tz),
-            "end": request_to_utc(task.end_time, tz),
-            "priority": task.priority,
-            "fixed": task.fixed,
-        }
-        for task in parsed_tasks
-    )
+    slots = [s for s in proposal.existing.values() if not s.completed] + proposal.new
 
-    overlap_pairs = 0
-    fixed_overlap_pairs = 0
-    inversions = 0
+    overlaps = fixed_overlaps = inversions = 0
+    for i, first in enumerate(slots):
+        for second in slots[i + 1:]:
+            if first.overlaps(second):
+                overlaps += 1
+                fixed_overlaps += first.fixed or second.fixed
 
-    for i in range(len(intervals)):
-        for j in range(i + 1, len(intervals)):
-            first, second = intervals[i], intervals[j]
+            earlier, later = sorted((first, second), key=lambda s: s.start)
+            inversions += later.priority > earlier.priority
 
-            if _overlaps(
-                first["start"], first["end"], second["start"], second["end"]
-            ):
-                overlap_pairs += 1
-                if first["fixed"] or second["fixed"]:
-                    fixed_overlap_pairs += 1
+    # Load per local calendar day, in hours.
+    per_day: dict[date, float] = defaultdict(float)
+    for slot in slots:
+        per_day[slot.start.astimezone(proposal.tz).date()] += (
+            (slot.end - slot.start).total_seconds() / 3600
+        )
+    daily_hours = list(per_day.values())
 
-            earlier, later = (
-                (first, second)
-                if first["start"] <= second["start"]
-                else (second, first)
-            )
-            if later["priority"] > earlier["priority"]:
-                inversions += 1
+    overload_hours = sum(max(0.0, hours - max_daily_hours) for hours in daily_hours)
 
-    per_day: dict[object, timedelta] = defaultdict(timedelta)
+    min_session = timedelta(minutes=min_session_minutes)
+    short_sessions = sum(new.end - new.start < min_session for new in proposal.new)
 
-    for interval in intervals:
-        per_day[interval["start"].date()] += interval["end"] - interval["start"]
-
-    overload_hours = sum(
-        max(0.0, total.total_seconds() / 3600 - max_daily_hours)
-        for total in per_day.values()
-    )
-
-    short_sessions = sum(
-        1
-        for task in parsed_tasks
-        if request_to_utc(task.end_time, tz) - request_to_utc(task.start_time, tz)
-        < timedelta(minutes=min_session_minutes)
-    )
-
-    daily_hours = [total.total_seconds() / 3600 for total in per_day.values()]
     imbalance = 0.0
-
     if len(daily_hours) > 1:
         mean = sum(daily_hours) / len(daily_hours)
-        variance = sum((hours - mean) ** 2 for hours in daily_hours) / len(
-            daily_hours
-        )
+        variance = sum((h - mean) ** 2 for h in daily_hours) / len(daily_hours)
         imbalance = min(10.0, variance ** 0.5)
 
     breakdown = {
-        "overlaps": -25 * (overlap_pairs - fixed_overlap_pairs)
-        - 40 * fixed_overlap_pairs,
+        "overlaps": -25 * (overlaps - fixed_overlaps) - 40 * fixed_overlaps,
         "priority_order": -min(15, 3 * inversions),
         "daily_overload": -round(5 * overload_hours),
         "fragmentation": -5 * short_sessions,
         "imbalance": -round(imbalance),
     }
 
-    score = max(0, min(100, 100 + sum(breakdown.values())))
-
-    notes = [
-        f"{overlap_pairs} overlapping task pair(s), "
-        f"{fixed_overlap_pairs} involving a fixed commitment",
-        f"{inversions} priority inversion(s)",
-        f"{round(overload_hours, 1)} hour(s) scheduled above the "
-        f"{max_daily_hours}h daily limit",
-        f"{short_sessions} new task(s) shorter than {min_session_minutes} minutes",
-        f"daily load varies by about {round(imbalance, 1)}h",
-    ]
-
     return {
-        "score": score,
+        "score": max(0, min(100, 100 + sum(breakdown.values()))),
         "breakdown": breakdown,
-        "notes": notes,
-        "tasks_evaluated": len(intervals),
+        "notes": [
+            f"{overlaps} overlapping task pair(s), {fixed_overlaps} involving a fixed commitment",
+            f"{inversions} priority inversion(s)",
+            f"{round(overload_hours, 1)} hour(s) scheduled above the {max_daily_hours}h daily limit",
+            f"{short_sessions} new task(s) shorter than {min_session_minutes} minutes",
+            f"daily load varies by about {round(imbalance, 1)}h",
+        ],
+        "tasks_evaluated": len(slots),
         "days_covered": len(per_day),
     }

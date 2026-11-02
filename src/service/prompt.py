@@ -1,11 +1,14 @@
 from sqlite3 import Connection
+import logging
 
+logger = logging.getLogger(__name__)
 from model.prompt import Prompt
 from model.task import Task
 
 import data.task as data
 from validation.schedule import validate_proposal
 from workflows.feedback_loop import generate_schedule
+import service.integration as integration
 
 
 async def create(
@@ -31,6 +34,10 @@ async def create(
         validate_proposal=validate_proposal,
     )
 
+    # The agents cannot delete yet. When ScheduleProposal gains a
+    # ``deletes: list[int]`` field (task IDs), it is applied here.
+    deletes = getattr(proposal, "deletes", None) or []
+
     # One transaction: either the whole proposal lands or none of it does.
     with conn:
         created = data.create(conn, proposal.tasks, user_id, timezone)
@@ -38,5 +45,16 @@ async def create(
             data.modify(conn, update.id, update, user_id, timezone)
             for update in proposal.updates
         ]
+        deleted_events = [
+            integration.archive_task(conn, user_id, task_id)
+            for task_id in deletes
+        ]
 
-    return [*created]
+    # Mirror to Google after the commit; failures are logged, not raised.
+    for task in [*created, *updated]:
+        integration.push_task(conn, user_id, task)
+
+    for event_id in deleted_events:
+        integration.push_task_delete(conn, user_id, event_id)
+
+    return [*created, *updated]

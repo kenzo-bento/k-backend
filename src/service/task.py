@@ -1,7 +1,10 @@
 from sqlite3 import Connection
 
-from model.task import Task, TaskUpdate
+from model.task import Task, TaskUpdate, TaskCreate
 import data.task as data
+import service.integration as integration
+from error import Overlap
+from helper.time import resolve_timezone
 
 def get_all(conn: Connection, user_id: int) -> list[Task]:
     return data.get_all(conn, user_id)
@@ -12,6 +15,34 @@ def get_one(conn: Connection, id: int, user_id: int) -> Task:
 def get_next_week(conn: Connection, user_id: int) -> list[Task]:
     return data.get_next_week(conn, user_id)
 
+def create(
+    conn: Connection,
+    user_id: int,
+    task: TaskCreate,
+    timezone: str | None = None,
+) -> Task:
+    """Create one task directly, without the planner.
+
+    Offset-less times are read as the user's local time. The task may not
+    overlap any of the user's unfinished tasks (back-to-back is fine); an
+    overlap raises ``Overlap`` naming the task it collides with. The new
+    task is mirrored to Google Calendar after it commits.
+    """
+    tz = resolve_timezone(timezone)
+    start = data.request_to_utc(task.start_time, tz)
+    end = data.request_to_utc(task.end_time, tz)
+
+    with conn:
+        for other in data.get_all(conn, user_id):
+            if not other.completed and start < other.end_time and end > other.start_time:
+                raise Overlap(msg=f'Overlaps "{other.name}"')
+
+        [created] = data.create(conn, [task], user_id, timezone)
+
+    integration.push_task(conn, user_id, created)
+
+    return created
+
 def modify(
     conn: Connection,
     id: int,
@@ -19,10 +50,20 @@ def modify(
     user_id: int,
     timezone: str | None = None,
 ) -> Task:
-    """Update a task, reading any offset-less time as the user's local time."""
+    """Update a task, reading any offset-less time as the user's local time.
+
+    The change is mirrored to Google Calendar after it commits.
+    """
     with conn:
-        return data.modify(conn, id, task, user_id, timezone)
+        modified = data.modify(conn, id, task, user_id, timezone)
+
+    integration.push_task(conn, user_id, modified)
+
+    return modified
 
 def delete(conn: Connection, id: int, user_id: int) -> None:
+    """Delete a task, archiving it in xtasks, and delete its Google event."""
     with conn:
-        return data.delete(conn, id, user_id)
+        event_id = integration.archive_task(conn, user_id, id)
+
+    integration.push_task_delete(conn, user_id, event_id)

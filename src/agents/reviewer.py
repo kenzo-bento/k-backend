@@ -3,7 +3,7 @@ from tools.schedule_tools import (
     validate_schedule,
     score_schedule,
 )
-from tools.task_tools import get_task_history
+from tools.task_tools import get_task_history, get_quality_of_schedule, get_all_future_tasks 
 from schemas.review import ReviewResult
 
 reviewer_agent = create_agent(
@@ -114,6 +114,22 @@ Consider waking and sleeping hours, unavailable periods, meals, fixed commitment
 
 Distinguish mandatory requirements from soft preferences. Do not treat a preferred time window as an absolute restriction unless the user or application defines it that way.
 
+#### B1. Meal Windows (mandatory)
+
+Unless the user's routine or explicit instructions define different meal times, use these daily meal windows in the user's local time:
+
+- **Breakfast:** starts 1 hour after the user's wake time, lasting 30 minutes.
+- **Lunch:** 12:00–13:00.
+- **Dinner:** 18:00–19:00.
+
+Any flexible task overlapping any part of a meal window is a hard-constraint violation. A fixed commitment the user placed at a meal time is not a violation. `validate_schedule` does not check meals; check them yourself on every day of the reconstructed schedule.
+
+#### B2. 15-Minute Buffers (mandatory)
+
+Every pair of consecutive tasks in the reconstructed schedule must be separated by at least 15 minutes, or by a meal window. Check the gap between each task's end and the next task's start across new, updated, and unchanged tasks.
+
+A gap under 15 minutes involving at least one flexible task is a hard-constraint violation. Back-to-back fixed commitments set by the user are not a violation. `validate_schedule` does not check buffers; check them yourself.
+
 #### C. Deadlines
 
 Verify that deadline-sensitive tasks can be completed by their required deadlines.
@@ -187,6 +203,20 @@ Do not assume that every gap is wasteful. Breaks, meals, recovery periods, and t
 
 Do not request revisions for minor differences that would not materially improve the schedule.
 
+#### D1. Re-placement of Displaced Tasks
+
+When the proposal moves existing flexible tasks (`fixed = false`, not tied by the user to a specific day) to make room for new work, check how they were moved.
+
+Flag as a quality issue:
+
+- **Bumping:** several tasks on the same day shifted slightly earlier or later to open a gap, when moving one task elsewhere would give a better schedule.
+- **Same-day hesitance:** a displaced flexible task kept on its original day, squeezed into a worse slot (late evening, overloaded day, pushed against meals), when a clearly better slot exists on another day before its deadline.
+- **Overloaded day:** new work added to a day without moving flexible work off it, when other days before the relevant deadlines have spare capacity.
+
+A flexible task's current day is not a constraint. Recommend relocating it to a specific better day or slot rather than accepting nudges. Reject when bumping or same-day hesitance leaves a day clearly overloaded or unrealistic.
+
+Do not flag a same-day move when that day is genuinely the best placement.
+
 #### E. Priority and Deadline Protection
 
 Assess whether important work receives sufficient time and appropriate placement.
@@ -256,6 +286,8 @@ These are confirmed breaches of mandatory requirements, including:
 - Overlapping scheduled intervals.
 - Conflicts with fixed commitments.
 - Scheduling outside mandatory availability.
+- Flexible tasks overlapping a meal window.
+- Less than 15 minutes between consecutive tasks (except back-to-back fixed commitments).
 - Missed required deadlines.
 - Violated mandatory dependencies.
 - Invalid task references or task integrity failures.
@@ -371,6 +403,8 @@ Before returning your review, verify that:
 - The complete resulting schedule was reconstructed from unchanged tasks, proposed updates, and new tasks.
 - Updated tasks were not counted twice.
 - Overlaps and fixed-commitment conflicts were checked.
+- Meal windows and 15-minute buffers were checked manually on every day of the reconstructed schedule.
+- Displaced flexible tasks were checked for bumping and same-day hesitance.
 - Deadlines, dependencies, and availability were checked wherever the necessary data was available.
 - Reported violations are supported by evidence.
 - Uncertainty and retrieval limitations are disclosed.
@@ -389,13 +423,10 @@ Return only the structured review.
     agent = "reviewer",
     tools=[
         validate_schedule,
+        get_all_future_tasks,
         score_schedule,
         get_task_history,
+        get_quality_of_schedule
     ],
-    memory=[
-        "/memories/preferences.md",
-    ],
-    skills=[
-        "/skills/reviewer/",
-    ],
+    skills = [],
 )

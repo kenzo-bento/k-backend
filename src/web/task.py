@@ -1,12 +1,12 @@
 from sqlite3 import Connection
 
 from fastapi import APIRouter, HTTPException, Depends
-from model.task import Task, TaskUpdate
+from model.task import Task, TaskUpdate, TaskCreate
 from model.user import User
 from auth import get_current_user
 from data import db
 import service.task as service
-from error import Missing
+from error import Missing, Overlap
 
 router = APIRouter(prefix = "/task")
 
@@ -34,6 +34,20 @@ def get_one(
         return service.get_one(conn, id, current_user.user_id)
     except Missing as exc:
         raise HTTPException(status_code = 404, detail=exc.msg)
+
+@router.post("", status_code = 201)
+def create(
+    task: TaskCreate,
+    current_user: User = Depends(get_current_user),
+    conn: Connection = Depends(db),
+) -> Task:
+    try:
+        return service.create(
+            conn, current_user.user_id, task, current_user.timezone
+        )
+    except Overlap as exc:
+        raise HTTPException(status_code = 409, detail = exc.msg)
+
 
 @router.patch("/{id}")
 def modify(
