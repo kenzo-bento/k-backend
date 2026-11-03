@@ -76,7 +76,7 @@ def create_agent(
 
     if agent == "profiler":
         model_name = "claude-sonnet-5"
-    elif agent == "scheduler" or agent == "judge":
+    elif agent in ("scheduler", "recurring_scheduler", "judge"):
         model_name = "claude-opus-5"
     else:
         model_name = "claude-haiku-5-5"

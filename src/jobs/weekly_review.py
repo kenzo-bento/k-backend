@@ -11,6 +11,9 @@ from error import Missing
 from helper.json import to_json
 from helper.time import resolve_timezone
 from metrics.metrics import evaluate_schedule
+from model.task import CalendarItem
+from service.calendar import as_task
+import service.recurring as recurring_service
 from model.evaluation import WeeklyEvaluationCreate
 from model.profile import ProfilerUpdate
 from jobs.profiling_workflow import run_profiler
@@ -56,6 +59,13 @@ async def evaluate_previous_week(user_id: int) -> int:
     conn = get_db()
     try:
         tasks = task_data.get_previous_week(conn, user_id)
+        # Recurring occurrences aren't stored; expand last week's, completed
+        # ones included, so the review sees them like tasks.
+        now = datetime.now(timezone.utc)
+        tasks += [
+            as_task(CalendarItem.from_occurrence(o))
+            for o in recurring_service.expand(conn, user_id, now - timedelta(days=7), now)
+        ]
         timezone_name = user_data.get_one_by_id(conn, user_id).timezone
         try:
             profile = profile_data.get(conn, user_id)

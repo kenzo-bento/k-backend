@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from data import Connection
 from error import Missing
@@ -10,6 +10,10 @@ from model.task import RecurringTask, RecurringTaskCreate, RecurringTaskUpdate
 # ``start_date`` and ``end_date``; its times are wall-clock times in its own
 # ``timezone``, so they are stored as-is, not converted to UTC. The model
 # has no user_id, so it lives only in the table.
+#
+# The rule is the only record of its occurrences: none are stored. How one
+# occurrence differs from the rule lives in data.exceptions, and
+# service.recurring.expand combines the two.
 
 # Selected by name, so the row layout doesn't depend on column order.
 COLUMNS = (
@@ -38,7 +42,7 @@ def _now() -> str:
 
 
 def get_all(conn: Connection, user_id: int) -> list[RecurringTask]:
-    """The user's recurring tasks, in week order."""
+    """The user's recurring tasks, ended ones included, in week order."""
     qry = f"""
         select {COLUMNS} from recurring_task
         where user_id = %s
@@ -48,12 +52,46 @@ def get_all(conn: Connection, user_id: int) -> list[RecurringTask]:
     return [row_to_model(row) for row in rows]
 
 
+def get_active(conn: Connection, user_id: int, on: date) -> list[RecurringTask]:
+    """The user's recurring tasks that haven't ended before ``on``."""
+    qry = f"""
+        select {COLUMNS} from recurring_task
+        where user_id = %(user_id)s and (end_date is null or end_date >= %(on)s)
+        order by day_of_week, start_time, id
+    """
+    rows = conn.execute(qry, {"user_id": user_id, "on": on}).fetchall()
+    return [row_to_model(row) for row in rows]
+
+
+def get_in_range(conn: Connection, user_id: int, first: date, last: date) -> list[RecurringTask]:
+    """The user's recurring tasks whose dates overlap ``first``..``last``.
+
+    A day of slack on each side covers zones away from UTC and occurrences
+    that run past midnight; expansion trims to the exact range.
+    """
+    qry = f"""
+        select {COLUMNS} from recurring_task
+        where user_id = %(user_id)s
+          and start_date <= %(last)s::date + 1
+          and (end_date is null or end_date >= %(first)s::date - 1)
+        order by day_of_week, start_time, id
+    """
+    rows = conn.execute(qry, {"user_id": user_id, "first": first, "last": last}).fetchall()
+    return [row_to_model(row) for row in rows]
+
+
 def get_one(conn: Connection, id: int, user_id: int) -> RecurringTask:
     qry = f"select {COLUMNS} from recurring_task where id=%(id)s and user_id=%(user_id)s"
     row = conn.execute(qry, {"id": id, "user_id": user_id}).fetchone()
     if row:
         return row_to_model(row)
     raise Missing(msg = f"Recurring task {id} not found")
+
+
+def get_owner(conn: Connection, id: int) -> int | None:
+    """The user a recurring task belongs to, or None if it doesn't exist."""
+    row = conn.execute("select user_id from recurring_task where id = %s", (id,)).fetchone()
+    return row[0] if row else None
 
 
 def create(
@@ -119,6 +157,7 @@ def modify(
 
 
 def delete(conn: Connection, id: int, user_id: int) -> bool:
+    """Delete a recurring task and, by cascade, its exceptions."""
     qry = "delete from recurring_task where id=%(id)s and user_id=%(user_id)s"
     curs = conn.execute(qry, {"id": id, "user_id": user_id})
     if curs.rowcount != 1:

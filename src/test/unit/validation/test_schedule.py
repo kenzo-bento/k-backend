@@ -11,9 +11,10 @@ from schemas.schedule import ScheduleProposal
 from validation.schedule import validate_proposal
 
 
-def validate(user, timezone=None, **proposal):
+def validate(user, timezone=None, user_prompt=None, **proposal):
     return asyncio.run(validate_proposal(
         user_id=user.user_id, proposal=ScheduleProposal(**proposal), timezone=timezone,
+        user_prompt=user_prompt,
     ))
 
 
@@ -164,3 +165,286 @@ def test_offset_less_times_are_read_in_the_users_timezone(user, conn):
 
     assert not validate(user, "America/New_York", **proposal).valid
     assert validate(user, "UTC", **proposal).valid
+
+
+# --- deletes ------------------------------------------------------------------
+
+from datetime import date, time, timezone as dt_timezone
+
+import service.recurring as recurring_service
+from model.task import (
+    InternalRecurringTaskDelete,
+    InternalRecurringTaskUpdate,
+    InternalTaskDelete,
+    OccurrenceCancel,
+    OccurrenceMove,
+    RecurringTaskCreate,
+)
+
+
+def test_delete_of_an_unknown_task(user):
+    result = validate(user, deletes=[InternalTaskDelete(task_id=999)])
+    assert result.issues == ["delete targets unknown task id 999"]
+
+
+def test_task_updated_and_deleted(user, make_task, at):
+    task = make_task(user.user_id, hours=10)
+    result = validate(user, updates=[move(task.id, at, 12, 13)], deletes=[InternalTaskDelete(task_id=task.id)])
+    assert result.issues == [f"task {task.id} is both updated and deleted"]
+
+
+def test_a_deleted_task_frees_its_time(user, make_task, at):
+    task = make_task(user.user_id, hours=10)
+    assert validate(user, tasks=[new(at, 10, 11)], deletes=[InternalTaskDelete(task_id=task.id)]).valid
+
+
+# --- recurring occurrences, expanded from their rules ---------------------------
+
+def tomorrow():
+    return datetime.now(dt_timezone.utc).date() + timedelta(days=1)
+
+
+def utc(day, hour, minute=0):
+    return datetime.combine(day, time(hour, minute), tzinfo=dt_timezone.utc)
+
+
+def series(**fields):
+    """Weekly from tomorrow, 18:00-19:00 UTC."""
+    values = dict(title="Gym", day_of_week=tomorrow().weekday(), start_time=time(18), end_time=time(19),
+                  fixed=False, start_date=tomorrow(), category="personal", timezone="UTC")
+    values.update(fields)
+    return RecurringTaskCreate(**values)
+
+
+@pytest.fixture
+def make_series(conn, user):
+    def make(**fields):
+        with conn:
+            [rule] = recurring_service.create(conn, user.user_id, [series(**fields)])
+        return rule
+    return make
+
+
+def task_on(day, start_hour, end_hour, name="Study"):
+    return TaskCreate(name=name, start_time=utc(day, start_hour), end_time=utc(day, end_hour),
+                      priority=3, fixed=False, category="work")
+
+
+def occ(rule, day):
+    return f"occurrence of recurring task {rule.id} ({rule.title}) on {day.isoformat()}"
+
+
+def test_new_task_overlapping_an_occurrence(user, make_series):
+    gym = make_series()
+    result = validate(user, tasks=[task_on(tomorrow(), 18, 20)])
+    assert result.issues == [f"new task[0] (Study) overlaps {occ(gym, tomorrow())}"]
+
+
+def test_occurrences_block_time_far_ahead(user, make_series):
+    gym = make_series()
+    in_a_year = tomorrow() + timedelta(weeks=52)
+    result = validate(user, tasks=[task_on(in_a_year, 18, 19)])
+    assert result.issues == [f"new task[0] (Study) overlaps {occ(gym, in_a_year)}"]
+
+
+def test_cancelled_and_completed_occurrences_dont_block(user, make_series, conn):
+    gym = make_series()
+    with conn:
+        recurring_service.apply_cancel(conn, user.user_id, gym.id, tomorrow())
+        recurring_service.apply_complete(conn, user.user_id, gym.id, tomorrow() + timedelta(days=7))
+    assert validate(user, tasks=[task_on(tomorrow(), 18, 19),
+                                 task_on(tomorrow() + timedelta(days=7), 18, 19)]).valid
+
+
+def test_a_moved_occurrence_blocks_its_new_time(user, make_series, conn):
+    gym = make_series()
+    with conn:
+        recurring_service.apply_move(conn, user.user_id, gym.id, tomorrow(), utc(tomorrow(), 7), utc(tomorrow(), 8))
+    assert validate(user, tasks=[task_on(tomorrow(), 18, 19)]).valid
+    result = validate(user, tasks=[task_on(tomorrow(), 7, 8)])
+    assert result.issues == [f"new task[0] (Study) overlaps {occ(gym, tomorrow())}"]
+
+
+# --- moving and cancelling single occurrences -----------------------------------
+
+def move_occurrence(rule, day, start, end, **fields):
+    return OccurrenceMove(recurring_task_id=rule.id, occurrence_date=day,
+                          new_start_time=start, new_end_time=end, reason="conflict", **fields)
+
+
+def test_a_flexible_occurrence_can_be_moved_out_of_a_conflict(user, make_series):
+    gym = make_series()
+    result = validate(
+        user,
+        tasks=[task_on(tomorrow(), 18, 19, name="Exam review")],
+        occurrence_moves=[move_occurrence(gym, tomorrow(), utc(tomorrow(), 7), utc(tomorrow(), 8))],
+    )
+    assert result.valid
+
+
+def test_a_moved_occurrence_is_checked_like_a_task(user, make_series, make_task, now):
+    gym = make_series()
+    blocker = make_task(user.user_id, hours=(utc(tomorrow(), 7) - now).total_seconds() / 3600)
+    result = validate(user, occurrence_moves=[
+        move_occurrence(gym, tomorrow(), blocker.start_time, blocker.end_time)])
+    assert result.issues == [f"moved {occ(gym, tomorrow())} overlaps task {blocker.id}"]
+
+
+def test_agents_cannot_move_or_cancel_a_fixed_occurrence_on_their_own(user, make_series):
+    lecture = make_series(title="Lecture", fixed=True)
+    result = validate(
+        user,
+        user_prompt="schedule my exam review",
+        occurrence_moves=[move_occurrence(lecture, tomorrow(), utc(tomorrow(), 7), utc(tomorrow(), 8))],
+        occurrence_cancels=[OccurrenceCancel(recurring_task_id=lecture.id,
+                                             occurrence_date=tomorrow() + timedelta(days=7), reason="busy")],
+    )
+    assert result.issues == [
+        f"occurrence of recurring task {lecture.id} on {tomorrow().isoformat()} belongs to a fixed series and "
+        "can only be moved when the user asked for it: set user_requested and quote the user's words in source_text",
+        f"occurrence of recurring task {lecture.id} on {(tomorrow() + timedelta(days=7)).isoformat()} belongs to a "
+        "fixed series and can only be cancelled when the user asked for it: set user_requested and quote the "
+        "user's words in source_text",
+    ]
+
+
+def test_claiming_a_user_request_needs_a_real_quote(user, make_series):
+    lecture = make_series(title="Lecture", fixed=True)
+    cancel = OccurrenceCancel(recurring_task_id=lecture.id, occurrence_date=tomorrow(), reason="asked",
+                              user_requested=True, source_text="skip my lecture tomorrow")
+    result = validate(user, user_prompt="schedule my exam review", occurrence_cancels=[cancel])
+    assert not result.valid
+
+
+def test_a_user_request_lets_a_fixed_occurrence_change(user, make_series):
+    lecture = make_series(title="Lecture", fixed=True)
+    cancel = OccurrenceCancel(recurring_task_id=lecture.id, occurrence_date=tomorrow(), reason="asked",
+                              user_requested=True, source_text="Skip my lecture tomorrow")
+    assert validate(user, user_prompt="Please   skip my lecture   tomorrow, I'm sick.",
+                    occurrence_cancels=[cancel]).valid
+
+
+def test_an_occurrence_needs_a_real_date_of_the_users_series(user, make_series, make_user):
+    gym = make_series()
+    result = validate(user, occurrence_cancels=[
+        OccurrenceCancel(recurring_task_id=gym.id, occurrence_date=tomorrow() + timedelta(days=1), reason="x"),
+        OccurrenceCancel(recurring_task_id=999, occurrence_date=tomorrow(), reason="x"),
+    ])
+    assert result.issues == [
+        f"recurring task {gym.id} has no occurrence on {(tomorrow() + timedelta(days=1)).isoformat()}",
+        "cancel targets unknown recurring task id 999",
+    ]
+
+
+def test_an_occurrence_changed_twice(user, make_series):
+    gym = make_series()
+    result = validate(
+        user,
+        occurrence_moves=[move_occurrence(gym, tomorrow(), utc(tomorrow(), 7), utc(tomorrow(), 8))],
+        occurrence_cancels=[OccurrenceCancel(recurring_task_id=gym.id, occurrence_date=tomorrow(), reason="x")],
+    )
+    assert result.issues == [f"occurrence of recurring task {gym.id} on {tomorrow().isoformat()} is moved or cancelled more than once"]
+
+
+def test_a_cancelled_occurrence_cannot_be_moved(user, make_series, conn):
+    gym = make_series()
+    with conn:
+        recurring_service.apply_cancel(conn, user.user_id, gym.id, tomorrow())
+    result = validate(user, occurrence_moves=[move_occurrence(gym, tomorrow(), utc(tomorrow(), 7), utc(tomorrow(), 8))])
+    assert result.issues == [f"occurrence of recurring task {gym.id} on {tomorrow().isoformat()} is cancelled; it can't be moved"]
+
+
+def test_occurrences_of_a_deleted_series_cannot_be_changed(user, make_series):
+    gym = make_series()
+    result = validate(user,
+                      recurring_deletes=[InternalRecurringTaskDelete(recurring_task_id=gym.id)],
+                      occurrence_cancels=[OccurrenceCancel(recurring_task_id=gym.id, occurrence_date=tomorrow(), reason="x")])
+    assert result.issues == [f"recurring task {gym.id} is deleted; don't also cancel its occurrences"]
+
+
+# --- series changes ---------------------------------------------------------------
+
+def test_unknown_recurring_task_ids(user):
+    result = validate(user,
+                      recurring_updates=[InternalRecurringTaskUpdate(id=998, title="x")],
+                      recurring_deletes=[InternalRecurringTaskDelete(recurring_task_id=999)])
+    assert result.issues == ["targets unknown recurring task id 998", "targets unknown recurring task id 999"]
+
+
+def test_another_users_recurring_task_is_unknown(make_user, conn):
+    alice, bob = make_user("alice"), make_user("bob")
+    with conn:
+        [rule] = recurring_service.create(conn, alice.user_id, [series()])
+    result = validate(bob, recurring_deletes=[InternalRecurringTaskDelete(recurring_task_id=rule.id)])
+    assert result.issues == [f"targets unknown recurring task id {rule.id}"]
+
+
+def test_recurring_task_updated_and_deleted(user, make_series):
+    gym = make_series()
+    result = validate(user,
+                      recurring_updates=[InternalRecurringTaskUpdate(id=gym.id, title="Swim")],
+                      recurring_deletes=[InternalRecurringTaskDelete(recurring_task_id=gym.id)])
+    assert result.issues == [f"recurring task {gym.id} is both updated and deleted"]
+
+
+def test_recurring_task_targeted_twice(user, make_series):
+    gym = make_series()
+    result = validate(user,
+                      recurring_updates=[InternalRecurringTaskUpdate(id=gym.id, title="Swim"),
+                                         InternalRecurringTaskUpdate(id=gym.id, title="Run")])
+    assert result.issues == [f"multiple updates target recurring task {gym.id}"]
+
+
+def test_empty_recurring_update(user, make_series):
+    gym = make_series()
+    result = validate(user, recurring_updates=[InternalRecurringTaskUpdate(id=gym.id)])
+    assert result.issues == [f"update to recurring task {gym.id} changes nothing"]
+
+
+def test_deleting_a_series_frees_its_time(user, make_series):
+    gym = make_series()
+    assert validate(user, tasks=[task_on(tomorrow(), 18, 19)],
+                    recurring_deletes=[InternalRecurringTaskDelete(recurring_task_id=gym.id)]).valid
+
+
+def test_retiming_a_series_frees_the_old_time_and_blocks_the_new(user, make_series):
+    gym = make_series()
+    to_seven = [InternalRecurringTaskUpdate(id=gym.id, start_time=time(7), end_time=time(8))]
+    assert validate(user, tasks=[task_on(tomorrow(), 18, 19)], recurring_updates=to_seven).valid
+    result = validate(user, tasks=[task_on(tomorrow(), 7, 8)], recurring_updates=to_seven)
+    assert result.issues == [f"new task[0] (Study) overlaps {occ(gym, tomorrow())}"]
+
+
+def test_a_retimed_series_is_checked_against_existing_tasks(user, make_series, make_task, now):
+    gym = make_series()
+    blocker = make_task(user.user_id, hours=(utc(tomorrow(), 7) - now).total_seconds() / 3600)
+    result = validate(user, recurring_updates=[InternalRecurringTaskUpdate(id=gym.id, start_time=time(7), end_time=time(8))])
+    assert result.issues == [f"{occ(gym, tomorrow())} overlaps task {blocker.id}"]
+
+
+def test_renaming_a_series_does_not_recheck_it(user, make_series, make_task, now):
+    # A clash that already exists isn't this proposal's doing.
+    gym = make_series()
+    make_task(user.user_id, hours=(utc(tomorrow(), 18) - now).total_seconds() / 3600)
+    assert validate(user, recurring_updates=[InternalRecurringTaskUpdate(id=gym.id, title="Weights")]).valid
+
+
+def test_new_series_against_new_tasks_existing_tasks_and_each_other(user, make_task, now):
+    blocker = make_task(user.user_id, hours=(utc(tomorrow() + timedelta(days=7), 19) - now).total_seconds() / 3600)
+    result = validate(
+        user,
+        tasks=[task_on(tomorrow(), 20, 21)],
+        recurring_creates=[series(title="Choir", start_time=time(19), end_time=time(21)),
+                           series(title="Band", start_time=time(20, 30), end_time=time(22))],
+    )
+    day0, day1 = tomorrow().isoformat(), (tomorrow() + timedelta(days=7)).isoformat()
+    assert f"new task[0] (Study) overlaps recurring_creates[0] (Choir) occurrence on {day0}" in result.issues
+    assert f"recurring_creates[0] (Choir) occurrence on {day1} overlaps task {blocker.id}" in result.issues
+    assert (f"recurring_creates[0] (Choir) occurrence on {day0} overlaps "
+            f"recurring_creates[1] (Band) occurrence on {day0}") in result.issues
+
+
+def test_new_series_with_room_is_valid(user, make_series):
+    make_series()
+    assert validate(user, tasks=[task_on(tomorrow(), 17, 18)],
+                    recurring_creates=[series(title="Choir", start_time=time(19), end_time=time(21))]).valid

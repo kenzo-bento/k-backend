@@ -24,18 +24,21 @@ def create(
     """Create one task directly, without the planner.
 
     Offset-less times are read as the user's local time. The task may not
-    overlap any of the user's unfinished tasks (back-to-back is fine); an
-    overlap raises ``Overlap`` naming the task it collides with. The new
-    task is mirrored to Google Calendar after it commits.
+    overlap any of the user's unfinished tasks or recurring occurrences
+    (back-to-back is fine); an overlap raises ``Overlap`` naming what it
+    collides with. The new task is mirrored to Google Calendar after it
+    commits.
     """
+    from service.calendar import find_overlap
+
     tz = resolve_timezone(timezone)
     start = data.request_to_utc(task.start_time, tz)
     end = data.request_to_utc(task.end_time, tz)
 
     with conn:
-        for other in data.get_all(conn, user_id):
-            if not other.completed and start < other.end_time and end > other.start_time:
-                raise Overlap(msg=f'Overlaps "{other.name}"')
+        other = find_overlap(conn, user_id, start, end)
+        if other is not None:
+            raise Overlap(msg=f'Overlaps "{other.name}"')
 
         [created] = data.create(conn, [task], user_id, timezone)
 

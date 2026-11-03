@@ -21,7 +21,8 @@ def proposal(name: str) -> ScheduleProposal:
     )])
 
 
-CHARACTERIZED = CharacterizedRequest(original_prompt="p", intent="add", requires_clarification=False)
+CHARACTERIZED = CharacterizedRequest(original_prompt="p", intent="add", recurring="no",
+                                     requires_clarification=False)
 APPROVED = ReviewResult(approved=True, overall_assessment="ok")
 REJECTED = ReviewResult(approved=False, quality_issues=["too packed"],
                         recommendations=["spread it out"], overall_assessment="no")

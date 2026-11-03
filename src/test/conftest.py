@@ -234,6 +234,8 @@ class FakeCalendar:
     def __init__(self):
         self.changes: list[dict] = []
         self.store: dict[str, dict] = {}
+        # Overrides of single instances of recurring events, by instance id.
+        self.instances: dict[str, dict] = {}
         self.calls: list[tuple] = []
         self.fail: dict[str, int] = {}
         self.token_gone = False
@@ -283,10 +285,17 @@ class FakeCalendar:
         def run():
             self.calls.append(("patch", eventId, body))
             self._maybe_fail("patch")
-            if eventId not in self.store:
-                raise http_error(404)
-            self.store[eventId].update(body, updated=google_time(datetime.now(UTC)))
-            return self.store[eventId]
+            if eventId in self.store:
+                self.store[eventId].update(body, updated=google_time(datetime.now(UTC)))
+                return self.store[eventId]
+            # An instance of a recurring event: "<series id>_<start>".
+            series, _, start = eventId.rpartition("_")
+            if series in self.store and "recurrence" in self.store[series]:
+                override = {**self.instances.get(eventId, {}), **body, "id": eventId,
+                            "recurringEventId": series, "updated": google_time(datetime.now(UTC))}
+                self.instances[eventId] = override
+                return override
+            raise http_error(404)
 
         return _Request(run)
 

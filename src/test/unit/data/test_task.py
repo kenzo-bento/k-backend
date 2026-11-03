@@ -148,14 +148,15 @@ def test_count_tasks(conn, user, make_task):
     assert task_data.count_tasks(conn, user.user_id) == 2
 
 
-def test_task_table_ends_with_source_and_project_id(conn):
-    # row_to_model reads ``select *`` rows by position.
+def test_task_table_column_positions(conn):
+    # row_to_model reads ``select *`` rows by position (source is 10,
+    # project_id 11). Recurring occurrences are no longer task rows.
     columns = [row[0] for row in conn.execute(
         "select column_name from information_schema.columns"
         " where table_schema = current_schema() and table_name = %s order by ordinal_position",
         ('task',),
     )]
-    assert columns[-2:] == ["source", "project_id"]
+    assert columns[10:] == ["source", "project_id"]
 
 
 # --- project_id ----------------------------------------------------------------

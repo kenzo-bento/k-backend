@@ -22,7 +22,10 @@ async def generate_schedule(
     on_status=None,
 ) -> ScheduleProposal:
     """
-    Run characterizer -> scheduler -> reviewer.
+    Run characterizer -> scheduler(s) -> reviewer.
+
+    The characterizer's ``recurring`` field decides which schedulers run:
+    the task scheduler, the recurring scheduler, or both in parallel.
 
     Every attempt re-runs the characterizer with the accumulated feedback,
     so a rejected proposal is reinterpreted from scratch instead of being
@@ -70,16 +73,19 @@ async def generate_schedule(
 
         if on_status:
             await on_status("scheduling")
-        # 2. Ask the scheduler to propose changes, using the stored profile.
+        # 2. Ask the scheduler(s) to propose changes, using the stored
+        #    profile. characterized.recurring picks the task scheduler, the
+        #    recurring scheduler, or both in parallel; see
+        #    workflows.scheduling_workflow.
         proposal = await run_scheduler(user_id, characterized, profile, feedback, tz_name)
 
         if not isinstance(proposal, ScheduleProposal):
             feedback = [
                 *feedback,
-                f"Attempt {attempt}: the scheduler did not return a valid "
-                "ScheduleProposal. Return structured output matching the "
-                "schema: tasks as TaskCreate and updates as "
-                "InternalTaskUpdate.",
+                f"Attempt {attempt}: a scheduler did not return a valid "
+                "proposal. Return structured output matching the schema: a "
+                "TaskProposal from the task scheduler, a RecurringProposal "
+                "from the recurring scheduler.",
             ]
             continue
 
@@ -93,6 +99,9 @@ async def generate_schedule(
             user_id=user_id,
             timezone=tz_name,
             proposal=proposal,
+            # Lets the validator check that a change to a fixed occurrence
+            # quotes what the user actually asked.
+            user_prompt=user_prompt,
         )
 
         if not validation.valid:

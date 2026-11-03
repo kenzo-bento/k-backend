@@ -1,4 +1,6 @@
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 from model.task import TaskUpdate, CharacterizedDraft
 
@@ -48,6 +50,15 @@ class CharacterizedRequest(BaseModel):
         description=(
             "The user's primary goal, such as adding tasks, rescheduling, "
             "modifying existing tasks, or requesting a schedule adjustment."
+        )
+    )
+
+    recurring: Literal["yes", "no", "both"] = Field(
+        description=(
+            "Which scheduler handles the request. 'yes': only recurring series "
+            "(creating, changing or ending a weekly recurring task). 'no': only "
+            "individual tasks, including one occurrence of a recurring task. "
+            "'both': the request needs both kinds of change."
         )
     )
 

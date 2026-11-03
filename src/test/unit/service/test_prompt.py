@@ -1,18 +1,32 @@
 """service.prompt: applying an agent proposal. The agent pipeline is stubbed."""
 
 import asyncio
-from datetime import timedelta
-from types import SimpleNamespace
+from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 
+import data.exceptions as exceptions_data
 import data.mapping as mapping
+import data.recurring as recurring_data
+import data.recurring_google as recurring_google
 import data.task as task_data
 import service.prompt as prompt_service
+import service.recurring as recurring_service
 from error import Missing
 from model.prompt import Prompt
-from model.task import InternalTaskUpdate, TaskCreate
+from model.task import (
+    InternalRecurringTaskDelete,
+    InternalRecurringTaskUpdate,
+    InternalTaskDelete,
+    InternalTaskUpdate,
+    OccurrenceCancel,
+    OccurrenceMove,
+    RecurringTaskCreate,
+    TaskCreate,
+)
 from schemas.schedule import ScheduleProposal
+
+UTC = timezone.utc
 
 
 @pytest.fixture
@@ -51,7 +65,8 @@ def test_creates_and_updates_tasks(conn, user, make_task, propose, now):
 
     result = run(conn, user, "add study time", "Europe/London")
 
-    assert [t.name for t in result] == ["Study", "Laundry"]
+    assert [(item.kind, item.name) for item in result.items] == [("task", "Study"), ("task", "Laundry")]
+    assert result.series == []
     assert task_data.get_one(conn, existing.id, user.user_id).start_time == now + timedelta(hours=12)
     assert calls[0]["user_prompt"] == "add study time"
     assert calls[0]["timezone"] == "Europe/London"
@@ -59,7 +74,8 @@ def test_creates_and_updates_tasks(conn, user, make_task, propose, now):
 
 def test_empty_proposal_changes_nothing(conn, user, propose):
     propose(ScheduleProposal())
-    assert run(conn, user) == []
+    result = run(conn, user)
+    assert (result.items, result.series) == ([], [])
     assert task_data.get_all(conn, user.user_id) == []
 
 
@@ -84,7 +100,7 @@ def test_pushes_created_and_updated_tasks_to_google(conn, user, make_task, propo
         updates=[InternalTaskUpdate(id=existing.id, name="Laundry (moved)", fixed=False)],
     ))
 
-    created, _ = run(conn, user)
+    created, _ = run(conn, user).items
 
     assert len(fake_google.called("insert")) == 2
     assert mapping.get_google_event_id(conn, user.user_id, created.id)
@@ -96,15 +112,12 @@ def test_google_failure_does_not_undo_the_proposal(conn, user, propose, now, fak
     fake_google.fail["insert"] = 500
     propose(ScheduleProposal(tasks=[new_task(now, "Study", 20)]))
 
-    [created] = run(conn, user)
+    [created] = run(conn, user).items
 
     assert task_data.get_one(conn, created.id, user.user_id).name == "Study"
 
 
-def test_applies_deletes_when_the_proposal_has_them(conn, user, make_task, propose,
-                                                   fake_google, connect_google):
-    # ScheduleProposal has no ``deletes`` field yet; service.prompt reads it
-    # if present. This pins that behaviour for when the field is added.
+def test_applies_deletes(conn, user, make_task, propose, fake_google, connect_google):
     connect_google(user.user_id)
     doomed = make_task(user.user_id, "Cancelled class")
     from service import task as task_service
@@ -112,9 +125,148 @@ def test_applies_deletes_when_the_proposal_has_them(conn, user, make_task, propo
     task_service.modify(conn, doomed.id, TaskUpdate(fixed=False), user.user_id)
     event_id = mapping.get_google_event_id(conn, user.user_id, doomed.id)
 
-    propose(SimpleNamespace(tasks=[], updates=[], deletes=[doomed.id]))
+    propose(ScheduleProposal(deletes=[InternalTaskDelete(task_id=doomed.id)]))
     run(conn, user)
 
     with pytest.raises(Missing):
         task_data.get_one(conn, doomed.id, user.user_id)
     assert ("delete", event_id) in fake_google.calls
+
+
+# --- recurring series and occurrences -------------------------------------------
+
+def tomorrow() -> date:
+    return datetime.now(UTC).date() + timedelta(days=1)
+
+
+def choir_rule(**fields):
+    values = dict(title="Choir", day_of_week=tomorrow().weekday(), start_time=time(19), end_time=time(21),
+                  fixed=False, start_date=tomorrow(), category="personal", timezone="UTC")
+    values.update(fields)
+    return RecurringTaskCreate(**values)
+
+
+@pytest.fixture
+def choir(conn, user):
+    """A weekly choir series starting tomorrow, 19:00-21:00 UTC."""
+    def make(**fields):
+        with conn:
+            [rule] = recurring_service.create(conn, user.user_id, [choir_rule(**fields)])
+        return rule
+    return make
+
+
+def at(day, hour):
+    return datetime.combine(day, time(hour), tzinfo=UTC)
+
+
+def test_recurring_creates_store_the_rule_and_push_one_google_series(conn, user, propose,
+                                                                      fake_google, connect_google):
+    connect_google(user.user_id)
+    propose(ScheduleProposal(recurring_creates=[choir_rule()]))
+
+    result = run(conn, user)
+
+    [rule] = recurring_data.get_all(conn, user.user_id)
+    assert [series.id for series in result.series] == [rule.id]
+    assert result.items == []
+    assert task_data.get_all(conn, user.user_id) == []  # no occurrence rows
+    [(_, _, body)] = fake_google.called("insert")
+    assert body["recurrence"][0].startswith("RRULE:FREQ=WEEKLY")
+
+
+def test_an_occurrence_move_writes_a_moved_exception(conn, user, propose, choir):
+    rule = choir()
+    propose(ScheduleProposal(occurrence_moves=[OccurrenceMove(
+        recurring_task_id=rule.id, occurrence_date=tomorrow(),
+        new_start_time=at(tomorrow() + timedelta(days=1), 7), new_end_time=at(tomorrow() + timedelta(days=1), 9),
+        reason="Clashes with the exam review",
+    )]))
+
+    [item] = run(conn, user).items
+
+    assert (item.kind, item.recurring_task_id, item.occurrence_date, item.moved) == ("occurrence", rule.id, tomorrow(), True)
+    [exception] = exceptions_data.get_for_rule(conn, user.user_id, rule.id)
+    assert (exception.kind, exception.new_start_time) == ("moved", at(tomorrow() + timedelta(days=1), 7))
+
+
+def test_an_occurrence_cancel_writes_a_cancelled_exception(conn, user, propose, choir, fake_google, connect_google):
+    connect_google(user.user_id)
+    rule = choir()
+    from service import integration
+    integration.push_series(conn, user.user_id, rule.id)
+    event_id = recurring_google.get_event_id(conn, user.user_id, rule.id)
+    propose(ScheduleProposal(occurrence_cancels=[OccurrenceCancel(
+        recurring_task_id=rule.id, occurrence_date=tomorrow(), reason="User is travelling")]))
+
+    run(conn, user)
+
+    [exception] = exceptions_data.get_for_rule(conn, user.user_id, rule.id)
+    assert exception.kind == "cancelled"
+    assert fake_google.instances[f"{event_id}_{tomorrow().strftime('%Y%m%d')}T190000Z"]["status"] == "cancelled"
+
+
+def test_recurring_updates_change_the_series_from_today(conn, user, propose, choir):
+    rule = choir()
+    propose(ScheduleProposal(recurring_updates=[
+        InternalRecurringTaskUpdate(id=rule.id, start_time=time(18), end_time=time(20)),
+    ]))
+
+    result = run(conn, user)
+
+    # Not started yet, so changed in place.
+    assert [series.id for series in result.series] == [rule.id]
+    assert recurring_data.get_one(conn, rule.id, user.user_id).start_time == time(18)
+
+
+def test_recurring_deletes_end_the_series(conn, user, propose, choir, fake_google, connect_google):
+    connect_google(user.user_id)
+    rule = choir()
+    from service import integration
+    integration.push_series(conn, user.user_id, rule.id)
+    propose(ScheduleProposal(recurring_deletes=[InternalRecurringTaskDelete(recurring_task_id=rule.id)]))
+
+    assert run(conn, user).series == []
+
+    assert recurring_data.get_all(conn, user.user_id) == []
+    assert fake_google.store == {}
+
+
+def test_an_occurrence_change_survives_a_series_split_in_the_same_proposal(conn, user, propose, choir):
+    rule = choir(start_date=tomorrow() - timedelta(days=14))
+    propose(ScheduleProposal(
+        occurrence_cancels=[OccurrenceCancel(recurring_task_id=rule.id, occurrence_date=tomorrow(),
+                                             reason="Concert week")],
+        recurring_updates=[InternalRecurringTaskUpdate(id=rule.id, start_time=time(18), end_time=time(20))],
+    ))
+
+    [successor] = run(conn, user).series
+
+    assert successor.id != rule.id
+    [exception] = exceptions_data.get_for_rule(conn, user.user_id, successor.id)
+    assert (exception.occurrence_date, exception.kind) == (tomorrow(), "cancelled")
+
+
+def test_a_bad_recurring_change_rolls_back_the_whole_proposal(conn, user, propose, choir, now):
+    rule = choir()
+    propose(ScheduleProposal(
+        tasks=[new_task(now, "Study", 20)],
+        occurrence_cancels=[OccurrenceCancel(recurring_task_id=rule.id, occurrence_date=tomorrow(), reason="x")],
+        recurring_updates=[InternalRecurringTaskUpdate(id=999, title="ghost")],
+    ))
+
+    with pytest.raises(Missing):
+        run(conn, user)
+
+    assert task_data.get_all(conn, user.user_id) == []
+    assert exceptions_data.get_for_rule(conn, user.user_id, rule.id) == []
+
+
+def test_agent_updates_ignore_nulls_but_can_clear_the_end_date():
+    assert InternalRecurringTaskUpdate(id=1, title=None, end_date=None).to_update().model_fields_set == set()
+
+    cleared = InternalRecurringTaskUpdate(id=1, clear_end_date=True).to_update()
+    assert cleared.model_fields_set == {"end_date"} and cleared.end_date is None
+
+    moved = InternalRecurringTaskUpdate(id=1, day_of_week=2).to_update()
+    assert moved.model_dump(exclude_unset=True) == {"day_of_week": 2}

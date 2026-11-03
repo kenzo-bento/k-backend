@@ -123,6 +123,10 @@ def _overlapping(
     rows = conn.execute(qry, params).fetchall()
     return [row_to_model(row) for row in rows]
 
+def get_overlapping(conn: Connection, user_id: int, start: datetime, end: datetime) -> list[Task]:
+    """The user's tasks overlapping ``start``..``end``, earliest first."""
+    return _overlapping(conn, user_id, start, end)
+
 def get_future_tasks(conn: Connection, user_id: int) -> list[Task]:
     """Return all tasks that have not ended yet, earliest first."""
     return _overlapping(conn, user_id, datetime.now(timezone.utc), None)
@@ -220,6 +224,7 @@ def modify(
     timezone_name: str | None = None,
     updated_at: datetime | None = None,
 ) -> Task:
+    """Update the fields the caller set; the caller owns the transaction."""
     # ``InternalTaskUpdate`` carries the target id; it belongs in the WHERE
     # clause only, never in the SET clause.
     params = task.model_dump(exclude_unset=True, exclude={"id"}, exclude_none = True)

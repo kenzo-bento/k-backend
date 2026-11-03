@@ -176,7 +176,10 @@ def post_prompt(client, text="plan my week"):
 
 
 def test_prompt_streams_status_then_the_tasks(client_for, prompt_result, sse_events):
-    recorder = prompt_result([TASK], stages=["characterizing", "scheduling", "reviewing"])
+    from model.task import CalendarItem
+    from service.prompt import PromptResult
+    recorder = prompt_result(PromptResult(items=[CalendarItem.from_task(TASK)]),
+                             stages=["characterizing", "scheduling", "reviewing"])
 
     response = post_prompt(client_for(web_prompt.router))
 
@@ -186,6 +189,7 @@ def test_prompt_streams_status_then_the_tasks(client_for, prompt_result, sse_eve
     assert [name for name, _ in events] == ["status", "status", "status", "complete"]
     assert [data["stage"] for _, data in events[:3]] == ["characterizing", "scheduling", "reviewing"]
     assert [t["id"] for t in events[-1][1]["tasks"]] == [5]
+    assert events[-1][1]["series"] == []
     assert recorder.call == ("plan my week", 1, "Europe/London")
     assert recorder.conn.closed
 

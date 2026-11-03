@@ -3,6 +3,9 @@
 Stored task times are UTC. Proposed times without an offset are the user's
 local wall clock, read in the timezone from ``AgentContext``. Everything is
 compared as UTC instants internally and reported back in the user's zone.
+
+Recurring occurrences aren't stored; each tool expands them for the window
+it looks at (``service.recurring.expand``), so they block time like tasks.
 """
 
 from collections import defaultdict
@@ -18,7 +21,7 @@ from agents.factory import AgentContext
 from data import get_db
 from data.task import get_all, request_to_utc, stored_to_utc
 from helper.time import utc_offset_label
-from model.task import InternalTaskUpdate, Task, TaskCreate
+from model.task import InternalTaskUpdate, Occurrence, Task, TaskCreate
 
 
 # Priority uses a 1-5 scale where 5 is the highest priority.
@@ -30,9 +33,9 @@ M = TypeVar("M", bound=BaseModel)
 
 @dataclass
 class Slot:
-    """A task's working state as UTC instants."""
+    """A task's or occurrence's working state as UTC instants."""
 
-    id: int | None  # None for a proposed new task
+    id: int | None  # None for a proposed new task or an occurrence
     name: str
     start: datetime
     end: datetime
@@ -67,6 +70,23 @@ class Slot:
             category=task.category,
         )
 
+    @classmethod
+    def from_occurrence(cls, item: Occurrence) -> "Slot":
+        return cls(
+            id=None,
+            name=f"{item.name} (recurring task {item.recurring_task_id}, {item.occurrence_date.isoformat()})",
+            start=item.start_time,
+            end=item.end_time,
+            completed=item.completed,
+            priority=item.priority,
+            fixed=item.fixed,
+            category=item.category,
+        )
+
+    @property
+    def label(self) -> str:
+        return f"task {self.id}" if self.id is not None else f"occurrence {self.name}"
+
     def overlaps(self, other: "Slot") -> bool:
         return self.start < other.end and self.end > other.start
 
@@ -79,6 +99,7 @@ class Proposal:
     new: list[Slot]
     updates: list[InternalTaskUpdate]
     existing: dict[int, Slot]  # stored tasks by id, with updates applied
+    occurrences: list[Slot]    # recurring occurrences in the window
     stored_count: int
     issues: list[str]
 
@@ -111,6 +132,17 @@ def _load_tasks(runtime: ToolRuntime[AgentContext]) -> list[Task]:
     conn = get_db()
     try:
         return get_all(conn, int(runtime.context["user_id"]))
+    finally:
+        conn.close()
+
+
+def _load_occurrences(runtime: ToolRuntime[AgentContext], start: datetime, end: datetime) -> list[Slot]:
+    """The user's recurring occurrences overlapping ``start``..``end``."""
+    from service.recurring import expand
+
+    conn = get_db()
+    try:
+        return [Slot.from_occurrence(item) for item in expand(conn, int(runtime.context["user_id"]), start, end)]
     finally:
         conn.close()
 
@@ -202,8 +234,13 @@ def _build_proposal(
     runtime: ToolRuntime[AgentContext],
     raw_tasks: list[dict] | None,
     raw_updates: list[dict] | None,
+    days: int = 7,
 ) -> Proposal:
-    """Parse a proposal, check its priorities, and apply it to stored tasks."""
+    """Parse a proposal, check its priorities, and apply it to stored tasks.
+
+    Recurring occurrences are expanded from now to ``days`` ahead, or to
+    the end of the latest proposed task if that is further.
+    """
     tz = _timezone(runtime)
 
     new_tasks, issues = _parse(TaskCreate, raw_tasks, "new task")
@@ -218,12 +255,18 @@ def _build_proposal(
     stored = _load_tasks(runtime)
     existing = {task.id: Slot.from_task(task) for task in stored}
     issues += _apply_updates(existing, updates, tz)
+    new = [Slot.from_new(task, tz) for task in new_tasks]
+
+    now = datetime.now(timezone.utc)
+    until = max([now + timedelta(days=days), *(slot.end for slot in new),
+                 *(slot.end for slot in existing.values() if slot.id in {u.id for u in updates})])
 
     return Proposal(
         tz=tz,
-        new=[Slot.from_new(task, tz) for task in new_tasks],
+        new=new,
         updates=updates,
         existing=existing,
+        occurrences=_load_occurrences(runtime, now, until),
         stored_count=len(stored),
         issues=issues,
     )
@@ -275,9 +318,10 @@ def get_available_slots(
 ) -> dict:
     """List the user's free time slots over the next few days.
 
-    Availability is the complement of the user's unfinished tasks inside
-    each day's ``day_start_hour``-``day_end_hour`` window. Overlapping tasks
-    are merged, and gaps shorter than ``min_minutes`` are dropped.
+    Availability is the complement of the user's unfinished tasks and
+    recurring occurrences inside each day's ``day_start_hour``-
+    ``day_end_hour`` window. Overlapping items are merged, and gaps shorter
+    than ``min_minutes`` are dropped.
 
     The day window and every returned time are in the user's own timezone,
     which is taken from the agent context: ``day_start_hour=8`` means 8 am
@@ -303,7 +347,7 @@ def get_available_slots(
 
     busy = [
         (max(slot.start, now), min(slot.end, horizon))
-        for slot in map(Slot.from_task, _load_tasks(runtime))
+        for slot in [*map(Slot.from_task, _load_tasks(runtime)), *_load_occurrences(runtime, now, horizon)]
         if not slot.completed and slot.start < horizon and slot.end > now
     ]
 
@@ -357,6 +401,10 @@ def validate_schedule(
     one. A task that is not fixed can still be relocated, but only by
     including an update that moves it; otherwise the collision stands.
 
+    Recurring occurrences count like tasks. A flexible occurrence in the
+    way can be moved with an ``occurrence_moves`` entry in the proposal;
+    this tool doesn't apply those, so its overlap is still reported here.
+
     Checked:
         * every task and update parses against the task model
         * ``priority`` lies in 1-5 (5 is the highest priority)
@@ -370,13 +418,13 @@ def validate_schedule(
     if days < 1:
         raise ValueError("days must be at least 1")
 
-    proposal = _build_proposal(runtime, tasks, updates)
+    proposal = _build_proposal(runtime, tasks, updates, days)
     issues = proposal.issues
     warnings: list[str] = []
 
     now = datetime.now(timezone.utc)
     horizon = now + timedelta(days=days)
-    active = [slot for slot in proposal.existing.values() if not slot.completed]
+    active = [slot for slot in [*proposal.existing.values(), *proposal.occurrences] if not slot.completed]
 
     # New tasks against the window and against existing tasks.
     for index, new in enumerate(proposal.new):
@@ -391,7 +439,12 @@ def validate_schedule(
             if not new.overlaps(slot):
                 continue
             if slot.fixed:
-                issues.append(f"{label} overlaps fixed commitment task {slot.id}")
+                issues.append(f"{label} overlaps fixed commitment {slot.label}")
+            elif slot.id is None:
+                issues.append(
+                    f"{label} overlaps {slot.label}; move that occurrence "
+                    "with an occurrence move or reschedule the new task"
+                )
             else:
                 issues.append(
                     f"{label} overlaps task {slot.id}; move that task "
@@ -411,9 +464,12 @@ def validate_schedule(
         if moved.completed:
             continue
         for other in active:
-            if other.id != task_id and moved.overlaps(other):
-                kind = "fixed commitment" if other.fixed else "task"
-                issues.append(f"task {task_id} would overlap {kind} {other.id}")
+            if other is not moved and moved.overlaps(other):
+                if other.id is not None:
+                    target = f"{'fixed commitment' if other.fixed else 'task'} {other.id}"
+                else:
+                    target = f"{'fixed ' if other.fixed else ''}{other.label}"
+                issues.append(f"task {task_id} would overlap {target}")
 
     return {
         "valid": not issues,
@@ -464,7 +520,7 @@ def score_schedule(
             "days_covered": 0,
         }
 
-    slots = [s for s in proposal.existing.values() if not s.completed] + proposal.new
+    slots = [s for s in [*proposal.existing.values(), *proposal.occurrences] if not s.completed] + proposal.new
 
     overlaps = fixed_overlaps = inversions = 0
     for i, first in enumerate(slots):

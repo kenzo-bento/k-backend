@@ -24,6 +24,7 @@ import data.integration as google_data
 import data.mapping as mapping
 import data.task as task_data
 from data import get_db
+from helper.time import resolve_timezone
 from model.task import Task, TaskCreate, TaskUpdate
 from error import Missing
 
@@ -67,6 +68,11 @@ CHANNEL_RENEWAL_WINDOW = timedelta(hours=24)
 # task ID. It lets the sync recognise its own events even before the
 # task/event link has been stored.
 K_TASK_PROPERTY = "k_task_id"
+
+# The same for recurring events, holding the recurring task ID. Every
+# instance of a recurring event inherits its properties, so a series can't
+# use K_TASK_PROPERTY: all its instances would claim the same task.
+K_RECURRING_PROPERTY = "k_recurring_id"
 
 # Defaults for tasks imported from Google events. Priority is on the 1-5
 # scale used by the scheduler; Google events are fixed commitments.
@@ -700,6 +706,178 @@ def push_task_delete(conn: Connection, user_id: int, google_event_id: str | None
         logger.exception("Failed to delete Google event %s", google_event_id)
 
 
+# --------------------------------------------------
+# Recurring tasks as recurring Google events
+# --------------------------------------------------
+# Each recurring task is one recurring Google event (RRULE weekly). Its
+# exceptions are overrides of single instances, addressed by Google's
+# instance id: the series' event id plus the instance's original start in
+# UTC. service.recurring imports this module, so it is imported lazily.
+
+WEEKDAYS = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+
+
+def _google_basic_utc(value: datetime) -> str:
+    """RFC 5545 basic UTC form, as RRULE UNTIL and instance ids use it."""
+    return value.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _local_event_time(value: datetime, timezone_name: str) -> dict:
+    """An event time as wall clock plus zone, so Google expands the series
+    in local time across daylight-saving changes."""
+    local = value.astimezone(resolve_timezone(timezone_name)).replace(tzinfo=None)
+    return {"dateTime": local.isoformat(timespec="seconds"), "timeZone": timezone_name}
+
+
+def series_to_google_event(rule) -> dict | None:
+    """The recurring Google event for a recurring task; None if the rule has
+    no occurrence at all (it ended before its first one)."""
+    from service import recurring
+
+    first_dates = recurring.occurrence_dates(rule, rule.start_date, rule.start_date + timedelta(days=6))
+    if not first_dates:
+        return None
+    first = recurring.occurrence_task(rule, first_dates[0])
+
+    rrule = f"RRULE:FREQ=WEEKLY;BYDAY={WEEKDAYS[rule.day_of_week]}"
+    if rule.end_date is not None:
+        last_dates = recurring.occurrence_dates(rule, rule.end_date - timedelta(days=6), rule.end_date)
+        if not last_dates:
+            return None
+        last = recurring.occurrence_task(rule, last_dates[-1])
+        rrule += f";UNTIL={_google_basic_utc(last.start_time)}"
+
+    return {
+        "summary": rule.title,
+        "start": _local_event_time(first.start_time, rule.timezone),
+        "end": _local_event_time(first.end_time, rule.timezone),
+        "recurrence": [rrule],
+        "extendedProperties": {"private": {K_RECURRING_PROPERTY: str(rule.id)}},
+    }
+
+
+def instance_id(event_id: str, rule, day) -> str:
+    """Google's id for the series instance originally on ``day``."""
+    from service import recurring
+    return f"{event_id}_{_google_basic_utc(recurring.occurrence_task(rule, day).start_time)}"
+
+
+def _push_instance(service, calendar_id: str, event_id: str, rule, day, exception) -> None:
+    """Make one instance of the series match the occurrence: cancelled, or
+    at its (possibly moved) times."""
+    from service import recurring
+
+    item = recurring.occurrence(rule, day, exception)
+    if item is None:
+        body = {"status": "cancelled"}
+    else:
+        body = {
+            "status": "confirmed",
+            "start": _local_event_time(item.start_time, rule.timezone),
+            "end": _local_event_time(item.end_time, rule.timezone),
+        }
+
+    try:
+        _execute(service.events().patch(
+            calendarId=calendar_id, eventId=instance_id(event_id, rule, day), body=body,
+        ))
+    except GoogleAPIError as exc:
+        # An instance Google doesn't have (outside the series' range).
+        if exc.status not in (404, 410):
+            raise
+
+
+def push_series(conn: Connection, user_id: int, recurring_task_id: int) -> None:
+    """
+    Mirror a recurring task, and every exception of it, to Google.
+
+    Patches the linked recurring event, or creates and links one. A rule
+    that no longer exists or has no occurrence left has its event deleted.
+    Exceptions are re-applied each time, since changing a series'
+    recurrence in Google can drop its instance overrides.
+    """
+    import data.exceptions as exceptions_data
+    import data.recurring as recurring_data
+    import data.recurring_google as recurring_google
+
+    if not get_connection_status(conn, user_id)["connected"]:
+        return
+
+    try:
+        service, calendar_id = get_calendar_service(conn, user_id)
+
+        try:
+            event_id = recurring_google.get_event_id(conn, user_id, recurring_task_id)
+        except Missing:
+            event_id = None
+
+        try:
+            rule = recurring_data.get_one(conn, recurring_task_id, user_id)
+            body = series_to_google_event(rule)
+        except Missing:
+            body = None
+
+        if body is None:
+            if event_id is not None:
+                _delete_event(service, calendar_id, event_id)
+                with conn:
+                    recurring_google.delete_by_rule(conn, user_id, recurring_task_id)
+            return
+
+        if event_id is not None:
+            try:
+                _execute(service.events().patch(calendarId=calendar_id, eventId=event_id, body=body))
+            except GoogleAPIError as exc:
+                if exc.status not in (404, 410):
+                    raise
+                event_id = None
+
+        if event_id is None:
+            created = _execute(service.events().insert(calendarId=calendar_id, body=body))
+            event_id = created["id"]
+            with conn:
+                recurring_google.create(conn, user_id, recurring_task_id, event_id)
+
+        for exception in exceptions_data.get_for_rule(conn, user_id, recurring_task_id):
+            _push_instance(service, calendar_id, event_id, rule, exception.occurrence_date, exception)
+    except Missing:
+        pass
+    except Exception:
+        logger.exception("Failed to push recurring task %s to Google Calendar", recurring_task_id)
+
+
+def push_occurrence(conn: Connection, user_id: int, recurring_task_id: int, day) -> None:
+    """Mirror one occurrence's current state to its Google instance."""
+    import data.exceptions as exceptions_data
+    import data.recurring as recurring_data
+    import data.recurring_google as recurring_google
+
+    if not get_connection_status(conn, user_id)["connected"]:
+        return
+
+    try:
+        try:
+            event_id = recurring_google.get_event_id(conn, user_id, recurring_task_id)
+        except Missing:
+            # Not in Google yet: pushing the series applies every exception.
+            push_series(conn, user_id, recurring_task_id)
+            return
+
+        service, calendar_id = get_calendar_service(conn, user_id)
+        rule = recurring_data.get_one(conn, recurring_task_id, user_id)
+        exception = exceptions_data.get_one(conn, user_id, recurring_task_id, day)
+        _push_instance(service, calendar_id, event_id, rule, day, exception)
+    except Missing:
+        pass
+    except Exception:
+        logger.exception("Failed to push occurrence %s/%s to Google Calendar", recurring_task_id, day)
+
+
+def push_series_delete(conn: Connection, user_id: int, google_event_id: str | None) -> None:
+    """Delete a deleted recurring task's event from Google Calendar."""
+    push_task_delete(conn, user_id, google_event_id)
+
+
 def archive_task(conn: Connection, user_id: int, task_id: int) -> str | None:
     """
     Delete a task, archiving it in ``xtasks``; the caller owns the transaction.
@@ -747,9 +925,12 @@ def _clear_sync_state(conn: Connection, user_id: int) -> None:
             # Credentials already dead; the channel expires on its own.
             pass
 
+    import data.recurring_google as recurring_google
+
     with conn:
         watch_channels.delete(conn, user_id)
         mapping.delete_all(conn, user_id)
+        recurring_google.delete_all(conn, user_id)
         google_data.set_sync_token(conn, user_id, None)
 
 
@@ -833,7 +1014,11 @@ def _list_changes(service, calendar_id: str, sync_token: str | None) -> tuple[li
     while True:
         params = {
             "calendarId": calendar_id,
-            "singleEvents": True,
+            # Recurring events arrive as one series event plus the instances
+            # that differ from it, which map onto recurring tasks and their
+            # exceptions. A token issued for other parameters doesn't work
+            # with these (migration 0004 reset them).
+            "singleEvents": False,
             "showDeleted": True,
             "maxResults": 2500,
             "pageToken": page_token,
@@ -1034,6 +1219,207 @@ def _reconcile_event(
     return "pulled"
 
 
+# --------------------------------------------------
+# Incremental sync of recurring events
+# --------------------------------------------------
+# K. is the source of truth for a series it owns: a change to the whole
+# series made in Google is overwritten with K.'s version, and deleting the
+# series in Google ends it. A change to one instance is the user's edit of
+# that occurrence and becomes an exception. A recurring event the user made
+# in Google is imported as a recurring task when it is weekly on a single
+# weekday with a time of day; other recurrence patterns are skipped.
+
+def _recurring_property(event: dict) -> int | None:
+    value = event.get("extendedProperties", {}).get("private", {}).get(K_RECURRING_PROPERTY)
+    return int(value) if value and value.isdigit() else None
+
+
+def _is_recurring_event(conn: Connection, user_id: int, event: dict) -> bool:
+    """A series event, an instance of one, or the deletion of a K. series
+    (which may carry only its id and status)."""
+    import data.recurring_google as recurring_google
+
+    if "recurrence" in event or "recurringEventId" in event or _recurring_property(event) is not None:
+        return True
+    try:
+        recurring_google.get_recurring_task_id(conn, user_id, event["id"])
+        return True
+    except Missing:
+        return False
+
+
+def _series_rule_id(conn: Connection, user_id: int, series_event_id: str, event: dict) -> int | None:
+    """The recurring task a series belongs to, by link or by K.'s property."""
+    import data.recurring_google as recurring_google
+
+    try:
+        return recurring_google.get_recurring_task_id(conn, user_id, series_event_id)
+    except Missing:
+        return _recurring_property(event)
+
+
+def _same_instant(google_time: dict, ours: dict) -> bool:
+    """Whether a Google event time and one K. would send are the same instant."""
+    if not google_time.get("dateTime") or not ours.get("dateTime"):
+        return False
+    theirs = datetime.fromisoformat(google_time["dateTime"])
+    if theirs.tzinfo is None:
+        theirs = theirs.replace(tzinfo=resolve_timezone(google_time.get("timeZone") or ours["timeZone"]))
+    mine = datetime.fromisoformat(ours["dateTime"]).replace(tzinfo=resolve_timezone(ours["timeZone"]))
+    return theirs == mine
+
+
+def _series_matches(event: dict, body: dict) -> bool:
+    return (
+        (event.get("summary") or "") == body["summary"]
+        and event.get("recurrence") == body["recurrence"]
+        and _same_instant(event.get("start", {}), body["start"])
+        and _same_instant(event.get("end", {}), body["end"])
+    )
+
+
+def _reconcile_recurring_event(conn: Connection, service, calendar_id: str, user_id: int, event: dict) -> str:
+    """Apply one changed recurring event (series or instance) to K."""
+    if "recurringEventId" in event:
+        return _reconcile_instance(conn, user_id, event)
+
+    import data.recurring as recurring_data
+    import data.recurring_google as recurring_google
+    from service import recurring
+
+    event_id = event["id"]
+    cancelled = event.get("status") == "cancelled"
+    rule_id = _series_rule_id(conn, user_id, event_id, event)
+
+    if rule_id is not None:
+        try:
+            rule = recurring_data.get_one(conn, rule_id, user_id)
+        except Missing:
+            with conn:
+                recurring_google.delete_by_rule(conn, user_id, rule_id)
+            return "unlinked"
+
+        if cancelled:
+            # Deleted in Google: end the series. The event is gone, so the
+            # change isn't pushed back.
+            with conn:
+                recurring_google.delete_by_rule(conn, user_id, rule_id)
+                recurring.apply_delete(conn, rule_id, user_id)
+            return "series_ended"
+
+        with conn:
+            recurring_google.create(conn, user_id, rule_id, event_id)
+        body = series_to_google_event(rule)
+        if body is None or _series_matches(event, body):
+            return "unchanged"
+        # Changed as a whole in Google: K.'s series wins.
+        push_series(conn, user_id, rule_id)
+        return "pushed"
+
+    if cancelled:
+        return "ignored"
+
+    created = _import_series(conn, user_id, event)
+    return "imported_series" if created else "skipped"
+
+
+def _import_series(conn: Connection, user_id: int, event: dict) -> bool:
+    """Import a recurring Google event the user made as a recurring task, if
+    it is weekly on one weekday with a time of day. Returns whether it was."""
+    import data.recurring as recurring_data
+    import data.recurring_google as recurring_google
+    from model.task import RecurringTaskCreate
+
+    rules = [line for line in event.get("recurrence", []) if line.startswith("RRULE:")]
+    start = event.get("start", {})
+    end = event.get("end", {})
+    if len(rules) != 1 or not start.get("dateTime") or not end.get("dateTime"):
+        return False
+
+    parts = dict(part.split("=", 1) for part in rules[0][len("RRULE:"):].split(";") if "=" in part)
+    days = parts.get("BYDAY", "").split(",") if parts.get("BYDAY") else []
+    if parts.get("FREQ") != "WEEKLY" or parts.get("INTERVAL", "1") != "1" or len(days) > 1 or "COUNT" in parts:
+        return False
+
+    zone = start.get("timeZone") or event.get("timeZone") or "UTC"
+    tz = resolve_timezone(zone)
+    local_start = datetime.fromisoformat(start["dateTime"])
+    local_end = datetime.fromisoformat(end["dateTime"])
+    if local_start.tzinfo is not None:
+        local_start, local_end = local_start.astimezone(tz), local_end.astimezone(tz)
+    if days and days[0] not in WEEKDAYS:
+        return False
+    weekday = WEEKDAYS.index(days[0]) if days else local_start.weekday()
+
+    end_date = None
+    if "UNTIL" in parts:
+        until = parts["UNTIL"]
+        until_at = (datetime.strptime(until, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).astimezone(tz)
+                    if "T" in until else datetime.strptime(until, "%Y%m%d").replace(tzinfo=tz))
+        end_date = until_at.date()
+        if end_date < datetime.now(tz).date():
+            return False  # already over
+
+    with conn:
+        [rule] = recurring_data.create(conn, [RecurringTaskCreate(
+            title=event.get("summary") or IMPORTED_NAME,
+            day_of_week=weekday,
+            start_time=local_start.time().replace(tzinfo=None),
+            end_time=local_end.time().replace(tzinfo=None),
+            fixed=True,
+            start_date=local_start.date(),
+            end_date=end_date,
+            category=IMPORTED_CATEGORY,
+            timezone=tz.key,
+        )], user_id)
+        recurring_google.create(conn, user_id, rule.id, event["id"])
+    return True
+
+
+def _reconcile_instance(conn: Connection, user_id: int, event: dict) -> str:
+    """One instance of a series changed in Google: make it an exception."""
+    import data.exceptions as exceptions_data
+    import data.recurring as recurring_data
+    from service import recurring
+
+    rule_id = _series_rule_id(conn, user_id, event["recurringEventId"], event)
+    if rule_id is None:
+        return "ignored"  # an instance of a series K. didn't import
+    try:
+        rule = recurring_data.get_one(conn, rule_id, user_id)
+    except Missing:
+        return "ignored"
+
+    original = event.get("originalStartTime", {}).get("dateTime")
+    if not original:
+        return "skipped"
+    day = _parse_google_time(original).astimezone(resolve_timezone(rule.timezone)).date()
+    if not recurring.is_occurrence_date(rule, day):
+        return "skipped"
+
+    current = exceptions_data.get_one(conn, user_id, rule_id, day)
+
+    if event.get("status") == "cancelled":
+        if current is not None and current.kind == "cancelled":
+            return "unchanged"
+        with conn:
+            recurring.apply_cancel(conn, user_id, rule_id, day)
+        return "occurrence_cancelled"
+
+    times = _event_times(event)
+    if times is None or times[1] <= times[0]:
+        return "skipped"
+
+    before = recurring.occurrence(rule, day, current)
+    with conn:
+        if current is not None and current.kind == "cancelled":
+            recurring.apply_restore(conn, user_id, rule_id, day)
+        recurring.apply_move(conn, user_id, rule_id, day, *times)
+    if before is not None and (before.start_time, before.end_time) == times:
+        return "unchanged"
+    return "occurrence_moved"
+
+
 def sync_google_changes(conn: Connection, user_id: int) -> dict[str, int]:
     """
     Incrementally sync the user's Google Calendar into K.
@@ -1071,7 +1457,9 @@ def sync_google_changes(conn: Connection, user_id: int) -> dict[str, int]:
             events, next_token = _list_changes(service, calendar_id, None)
 
         outcomes = Counter(
-            _reconcile_event(conn, service, calendar_id, user_id, event)
+            _reconcile_recurring_event(conn, service, calendar_id, user_id, event)
+            if _is_recurring_event(conn, user_id, event)
+            else _reconcile_event(conn, service, calendar_id, user_id, event)
             for event in events
         )
 

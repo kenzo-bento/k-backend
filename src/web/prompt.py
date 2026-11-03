@@ -42,7 +42,10 @@ async def create(
                 result = await service.create(
                     conn, prompt, current_user.user_id, current_user.timezone, on_status = on_status
                 )
-                await queue.put(("complete", {"tasks": [t.model_dump(mode="json") for t in result]}))
+                await queue.put(("complete", {
+                    "tasks": [item.model_dump(mode="json") for item in result.items],
+                    "series": [rule.model_dump(mode="json") for rule in result.series],
+                }))
             except Duplicate as exc:
                 await queue.put(("error", {"message": str(exc.msg)}))
             except RuntimeError as exc:
