@@ -1,20 +1,18 @@
 from data import Connection
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, HTTPException, Depends, Request
+from fastapi import APIRouter, HTTPException, Depends, Form, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from model.user import User, UserCreate
 from auth import get_current_user
 from data import db
 import service.user as service
 from error import Missing, Duplicate
-from datetime import timedelta
-from limiter import limiter
+from limiter import client_ip, limiter
+import service.auth_tokens as auth_tokens
+from web.auth import access_token_body, set_refresh_cookie
 
 router = APIRouter(prefix = "/user")
-
-# Authentication Details
-ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
 def unauthed():
     raise HTTPException(
@@ -28,19 +26,27 @@ def unauthed():
 @limiter.limit("5/minute")
 def create_access_token(
     request: Request,
+    response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
+    remember_me: bool = Form(True),
     conn: Connection = Depends(db),
 ):
-    """Get username and password from OAuth form,
-        return access token"""
+    """Log in with the OAuth password form.
+
+    Returns a short-lived access token and sets the HttpOnly k_refresh
+    cookie that renews it (/user/auth/refresh): persistent for 30 days of
+    inactivity (at most 90) with ``remember_me``, a session cookie good for
+    12 hours without.
+    """
     user = service.auth_user(conn, form_data.username, form_data.password)
     if not user:
         unauthed()
-    expires = timedelta(minutes = ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = service.create_access_token(
-        data = {"sub" : str(user.user_id)}, expires = expires
+    issued = auth_tokens.issue(
+        conn, user.user_id, persistent=remember_me,
+        user_agent=request.headers.get("user-agent"), ip=client_ip(request),
     )
-    return {"access_token" : access_token, "token_type" : "bearer"}
+    set_refresh_cookie(response, issued)
+    return access_token_body(user.user_id)
 
 # CRUD
 

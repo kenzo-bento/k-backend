@@ -1,5 +1,6 @@
 from datetime import timedelta, datetime, timezone
 import os
+import uuid
 from data import Connection
 from jose import jwt 
 from model.user import User, UserCreate, UserHashed
@@ -15,6 +16,14 @@ password_hash = PasswordHash.recommended()
 SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = "HS256"
 
+# Access tokens are short-lived; the HttpOnly refresh cookie renews them
+# (service.auth_tokens). The only lifetime constant for them.
+ACCESS_TOKEN_TTL = timedelta(minutes=15)
+
+# The "type" claim every access token carries. A JWT without it (or with
+# another type) is not an access token and is rejected.
+ACCESS_TOKEN_TYPE = "access"
+
 def verify_password(plain: str, hash:str) -> bool:
     """Hash <plain> and compare with <has> from database"""
     try:
@@ -26,13 +35,22 @@ def get_hash(plain:str) -> str:
     """Return hash of a <plain> string"""
     return password_hash.hash(plain)
 
-def get_jwt_user_id(token:str)->str|None:
-    """Return user ID from JWT access <token>"""
-    try: 
+def get_jwt_user_id(token:str)->int|None:
+    """Return the user ID from a JWT access <token>, or None.
+
+    Only tokens issued by ``create_access_token`` count: they must carry
+    ``type == "access"`` and must not have expired.
+    """
+    try:
         payload = jwt.decode(token, SECRET_KEY, algorithms = [ALGORITHM], options={
                 "require_exp": True,
                 "require_sub": True,
+                "require_iat": True,
+                "require_jti": True,
             },)
+        if payload.get("type") != ACCESS_TOKEN_TYPE:
+            return None
+
         sub = payload.get("sub")
 
         if not isinstance(sub, str) or not sub.isdigit():
@@ -85,12 +103,18 @@ def auth_user(conn: Connection, name:str, plain:str) -> User | None:
 
 def create_access_token(data:dict,
                         expires: timedelta | None = None):
-    """Return a JWT access token"""
+    """Return a JWT access token, valid for ``expires`` (default
+    ACCESS_TOKEN_TTL). It always carries type, iat and a unique jti."""
     src = data.copy()
     now = datetime.now(timezone.utc)
-    if not expires:
-        expires = timedelta(minutes = 15)
-    src.update({"exp" : now + expires})
+    if expires is None:
+        expires = ACCESS_TOKEN_TTL
+    src.update({
+        "exp": now + expires,
+        "iat": now,
+        "jti": uuid.uuid4().hex,
+        "type": ACCESS_TOKEN_TYPE,
+    })
     encoded_jwt = jwt.encode(src, SECRET_KEY, algorithm = ALGORITHM)
     return encoded_jwt
 

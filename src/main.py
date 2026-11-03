@@ -39,7 +39,7 @@ from apscheduler import AsyncScheduler, ConflictPolicy
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import FastAPI
-from web import prompt, task, user, profile, integration, calendar, recurring
+from web import prompt, task, user, profile, integration, calendar, recurring, auth
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from fastapi.middleware.cors import CORSMiddleware
@@ -47,6 +47,7 @@ from limiter import limiter
 from data import init_db
 import service.integration as google_service
 import service.recurring as recurring_service
+import service.auth_tokens as auth_tokens
 from jobs.weekly_review import review_all_users
 
 @asynccontextmanager
@@ -74,6 +75,16 @@ async def lifespan(app: FastAPI):
             review_all_users,
             CronTrigger(day_of_week = "mon", hour = 6, minute = 0, timezone = "UTC"),
             id = "weekly_review",
+            conflict_policy = ConflictPolicy.replace,
+        )
+
+        # Daily: delete refresh tokens that expired or were revoked more
+        # than 30 days ago.
+        await scheduler.add_schedule(
+            auth_tokens.cleanup,
+            CronTrigger(hour = 4, minute = 0, timezone = "UTC"),
+            id = "cleanup_refresh_tokens",
+            job_executor = "threadpool",
             conflict_policy = ConflictPolicy.replace,
         )
 
@@ -108,6 +119,7 @@ app.add_middleware(
 app.include_router(integration.router)
 app.include_router(prompt.router)
 app.include_router(task.router)
+app.include_router(auth.router)
 app.include_router(user.router)
 app.include_router(profile.router)
 app.include_router(calendar.router)

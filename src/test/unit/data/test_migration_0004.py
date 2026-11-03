@@ -81,7 +81,10 @@ def test_occurrence_rows_become_exceptions_without_losing_data(scratch, tmp_path
             VALUES (1, 'x', 'primary', %s, %s, 'old-token')
         """, (now, now))
 
-    assert migrate(conn) == ["0004_recurring_exceptions.sql"]
+    only_0004 = tmp_path / "only_0004"
+    only_0004.mkdir()
+    shutil.copy(MIGRATIONS_DIR / "0004_recurring_exceptions.sql", only_0004)
+    assert migrate(conn, only_0004) == ["0004_recurring_exceptions.sql"]
 
     exceptions = conn.execute("""
         SELECT occurrence_date::text, kind, new_start_time, new_end_time FROM recurring_exception

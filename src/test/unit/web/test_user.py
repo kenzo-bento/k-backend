@@ -31,13 +31,15 @@ def test_register_validates_input(client_for):
         assert client.post("/user/", json=body).status_code == 422
 
 
-def test_token(client_for, stub):
-    stub(user_service, "auth_user", ALICE)
+def test_token(client_for, stub, user):
+    stub(user_service, "auth_user", user)
     response = client_for(web_user.router, authed=False).post(
-        "/user/token", data={"username": "alice", "password": "correct-horse"})
+        "/user/token", data={"username": user.name, "password": "correct-horse"})
     assert response.status_code == 200
     assert response.json()["token_type"] == "bearer"
-    assert user_service.get_jwt_user_id(response.json()["access_token"]) == 1
+    assert response.json()["expires_in"] == 900
+    assert user_service.get_jwt_user_id(response.json()["access_token"]) == user.user_id
+    assert response.cookies.get("k_refresh")
 
 
 def test_token_with_wrong_password(client_for, stub):
