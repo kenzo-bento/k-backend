@@ -9,6 +9,7 @@ import data.task as data
 from validation.schedule import validate_proposal
 from workflows.feedback_loop import generate_schedule
 import service.integration as integration
+import data.recurring as recurring
 
 
 async def create(
@@ -16,6 +17,7 @@ async def create(
     prompt: Prompt,
     user_id: int,
     timezone: str | None = None,
+    on_status = None,
 ) -> list[Task]:
     """Turn a free-text request into persisted schedule changes.
 
@@ -32,12 +34,13 @@ async def create(
         user_prompt=prompt.input,
         timezone=timezone,
         validate_proposal=validate_proposal,
+        on_status = on_status,
     )
 
-    # The agents cannot delete yet. When ScheduleProposal gains a
-    # ``deletes: list[int]`` field (task IDs), it is applied here.
     deletes = getattr(proposal, "deletes", None) or []
 
+    if on_status:
+        await on_status("completed")
     # One transaction: either the whole proposal lands or none of it does.
     with conn:
         created = data.create(conn, proposal.tasks, user_id, timezone)
@@ -45,6 +48,13 @@ async def create(
             data.modify(conn, update.id, update, user_id, timezone)
             for update in proposal.updates
         ]
+
+
+        _ = [
+            data.delete(conn, delete.task_id, user_id) for delete in deletes
+        ]
+
+        recurring_events = recurring.create(conn, proposal.recurring_creates, user_id)
         deleted_events = [
             integration.archive_task(conn, user_id, task_id)
             for task_id in deletes

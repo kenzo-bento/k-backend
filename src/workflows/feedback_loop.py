@@ -19,6 +19,7 @@ async def generate_schedule(
     user_prompt: str,
     timezone: str | None = None,
     validate_proposal,
+    on_status=None,
 ) -> ScheduleProposal:
     """
     Run characterizer -> scheduler -> reviewer.
@@ -54,6 +55,9 @@ async def generate_schedule(
         #    fed back here too, so a misreading is corrected rather than
         #    merely worked around.
 
+        if on_status:
+            await on_status("characterizing")
+
         characterized = await run_characterizer(tz_name = tz_name, feedback = feedback, user_id = user_id, user_prompt = user_prompt)
         if not isinstance(characterized, CharacterizedRequest):
             feedback = [
@@ -64,6 +68,8 @@ async def generate_schedule(
             ]
             continue
 
+        if on_status:
+            await on_status("scheduling")
         # 2. Ask the scheduler to propose changes, using the stored profile.
         proposal = await run_scheduler(user_id, characterized, profile, feedback, tz_name)
 
@@ -97,6 +103,8 @@ async def generate_schedule(
             ]
             continue
 
+        if on_status:
+            await on_status("reviewing")
         # 4. Ask the reviewer to assess the proposed changes.
         review = await run_reviewer(user_prompt, profile, proposal, feedback, user_id, tz_name)
 

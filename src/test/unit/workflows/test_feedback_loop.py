@@ -63,10 +63,35 @@ def agents(monkeypatch):
     return script, seen
 
 
-def generate(script):
+def generate(script, on_status=None):
     return asyncio.run(loop.generate_schedule(
         user_id=1, user_prompt="plan", timezone="UTC", validate_proposal=script["validate"],
+        on_status=on_status,
     ))
+
+
+def recorder():
+    stages = []
+
+    async def on_status(stage):
+        stages.append(stage)
+
+    return stages, on_status
+
+
+def test_reports_each_stage_as_it_starts(agents):
+    script, _ = agents
+    stages, on_status = recorder()
+    generate(script, on_status)
+    assert stages == ["characterizing", "scheduling", "reviewing"]
+
+
+def test_a_rejected_attempt_reports_its_stages_again(agents):
+    script, _ = agents
+    script["reviewer"] = [REJECTED, APPROVED, APPROVED]
+    stages, on_status = recorder()
+    generate(script, on_status)
+    assert stages == ["characterizing", "scheduling", "reviewing"] * 2
 
 
 def names(result):

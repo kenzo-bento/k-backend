@@ -56,47 +56,82 @@ def agents(monkeypatch):
 
 
 def prompt(client, headers, text="plan my day"):
+    """POST /prompt and return the raw streaming response."""
     return client.post("/prompt", json={"input": text}, headers=headers)
 
 
-def test_prompt_creates_tasks_visible_through_the_api(client, register, agents):
+@pytest.fixture
+def plan(client, sse_events):
+    """POST /prompt, require the stream to finish with ``complete``, and return its tasks."""
+
+    def run(headers, text="plan my day"):
+        response = prompt(client, headers, text)
+        assert response.status_code == 200, response.text
+        events = sse_events(response)
+        assert events and events[-1][0] == "complete", events
+        return events[-1][1]["tasks"]
+
+    return run
+
+
+def test_prompt_creates_tasks_visible_through_the_api(client, register, agents, plan):
     _, headers = register()
     agents["proposals"] = [ScheduleProposal(tasks=[new("Study", 9, 10), new("Gym", 18, 19)])]
 
-    response = prompt(client, headers)
+    tasks = plan(headers)
 
-    assert response.status_code == 201
-    assert sorted(t["name"] for t in response.json()) == ["Gym", "Study"]
+    assert sorted(t["name"] for t in tasks) == ["Gym", "Study"]
     assert sorted(t["name"] for t in client.get("/task", headers=headers).json()) == ["Gym", "Study"]
 
 
-def test_onboarding_profile_reaches_the_scheduler(client, register, agents):
+def test_prompt_streams_each_stage_before_the_result(client, register, agents, sse_events):
+    _, headers = register()
+    agents["proposals"] = [ScheduleProposal(tasks=[new("Study", 9, 10)])]
+
+    response = prompt(client, headers)
+
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = sse_events(response)
+    assert events[:-1] == [
+        ("status", {"stage": "characterizing"}),
+        ("status", {"stage": "scheduling"}),
+        ("status", {"stage": "reviewing"}),
+        ("status", {"stage": "completed"}),
+    ]
+    assert events[-1][0] == "complete"
+
+
+def test_onboarding_profile_reaches_the_scheduler(client, register, agents, plan):
     _, headers = register()
     agents["proposals"] = [ScheduleProposal()]
-    prompt(client, headers)
+    plan(headers)
     assert agents["profiles"] == ["No profile recorded."]
 
     client.post("/profile/onboarding", headers=headers, json={
         "wake_time": "06:00:00", "sleep_time": "22:30:00", "focus_time": "afternoons", "focus_length": 40,
     })
     agents["proposals"] = [ScheduleProposal()]
-    prompt(client, headers)
+    plan(headers)
     assert '"focus_time": "afternoons"' in agents["profiles"][-1]
     assert '"focus_length": 40' in agents["profiles"][-1]
 
 
-def test_overlapping_proposal_is_rejected_and_retried_with_the_issue(client, register, agents):
+def test_overlapping_proposal_is_rejected_and_retried_with_the_issue(client, register, agents, plan, sse_events):
     _, headers = register()
     agents["proposals"] = [ScheduleProposal(tasks=[new("Meeting", 9, 10, fixed=True)])]
-    prompt(client, headers)
+    plan(headers)
 
     agents["proposals"] = [
         ScheduleProposal(tasks=[new("Study", 9.5, 10.5)]),  # overlaps the meeting
         ScheduleProposal(tasks=[new("Study", 10.5, 11.5)]),
     ]
-    response = prompt(client, headers)
+    events = sse_events(prompt(client, headers))
 
-    assert response.status_code == 201
+    # The failed attempt stops after scheduling; the retry starts over.
+    assert [data["stage"] for name, data in events if name == "status"] == [
+        "characterizing", "scheduling", "characterizing", "scheduling", "reviewing", "completed",
+    ]
+    assert events[-1][0] == "complete"
     assert any("overlaps fixed commitment" in line for line in agents["feedback"][-1])
     tasks = client.get("/task", headers=headers).json()
     study = next(t for t in tasks if t["name"] == "Study")
@@ -107,10 +142,10 @@ def test_overlapping_proposal_is_rejected_and_retried_with_the_issue(client, reg
     "Known bug: when every attempt fails validation, the feedback loop "
     "returns the last (overlapping) proposal and it is written."
 ))
-def test_overlapping_proposal_is_never_written(client, register, agents):
+def test_overlapping_proposal_is_never_written(client, register, agents, plan):
     _, headers = register()
     agents["proposals"] = [ScheduleProposal(tasks=[new("Meeting", 9, 10, fixed=True)])]
-    prompt(client, headers)
+    plan(headers)
 
     agents["proposals"] = [ScheduleProposal(tasks=[new("Study", 9.5, 10.5)])] * loop.MAX_ATTEMPTS
     prompt(client, headers)
@@ -118,31 +153,38 @@ def test_overlapping_proposal_is_never_written(client, register, agents):
     assert [t["name"] for t in client.get("/task", headers=headers).json()] == ["Meeting"]
 
 
-def test_prompt_can_move_an_existing_task(client, register, agents):
+def test_prompt_can_move_an_existing_task(client, register, agents, plan):
     _, headers = register()
     agents["proposals"] = [ScheduleProposal(tasks=[new("Laundry", 9, 10)])]
-    [laundry] = prompt(client, headers).json()
+    [laundry] = plan(headers)
 
     agents["proposals"] = [lambda: ScheduleProposal(
         tasks=[new("Dentist", 9, 10, fixed=True)],
         updates=[InternalTaskUpdate(id=laundry["id"], start_time=at(14), end_time=at(15), fixed=False)],
     )]
-    assert prompt(client, headers).status_code == 201
+    plan(headers)
 
     moved = client.get(f"/task/{laundry['id']}", headers=headers).json()
     assert datetime.fromisoformat(moved["start_time"]) == at(14)
 
 
-def test_agents_giving_up_is_503(client, register, agents):
+def test_agents_giving_up_streams_an_error(client, register, agents, sse_events):
     _, headers = register()
     agents["proposals"] = [None] * loop.MAX_ATTEMPTS
-    assert prompt(client, headers).status_code == 503
+
+    response = prompt(client, headers)
+
+    assert response.status_code == 200
+    name, data = sse_events(response)[-1]
+    assert name == "error"
+    assert "No agent produced a usable proposal" in data["message"]
+    assert client.get("/task", headers=headers).json() == []
 
 
-def test_manual_edit_and_delete(client, register, agents, conn):
+def test_manual_edit_and_delete(client, register, agents, conn, plan):
     _, headers = register()
     agents["proposals"] = [ScheduleProposal(tasks=[new("Essay", 9, 11)])]
-    [essay] = prompt(client, headers).json()
+    [essay] = plan(headers)
 
     patched = client.patch(f"/task/{essay['id']}", json={"name": "Essay draft", "fixed": False}, headers=headers)
     assert patched.json()["name"] == "Essay draft"
@@ -153,11 +195,11 @@ def test_manual_edit_and_delete(client, register, agents, conn):
     assert archived == ("Essay draft",)
 
 
-def test_users_cannot_touch_each_others_tasks(client, register, agents):
+def test_users_cannot_touch_each_others_tasks(client, register, agents, plan):
     _, alice = register("alice")
     _, bob = register("bob")
     agents["proposals"] = [ScheduleProposal(tasks=[new("Private", 9, 10)])]
-    [task] = prompt(client, alice).json()
+    [task] = plan(alice)
 
     assert client.get("/task", headers=bob).json() == []
     assert client.get(f"/task/{task['id']}", headers=bob).status_code == 404
@@ -190,8 +232,8 @@ def test_create_a_task_directly_without_the_planner(client, register, agents):
     assert len(client.get("/task", headers=headers).json()) == 1
 
 
-def test_week_view(client, register, agents):
+def test_week_view(client, register, agents, plan):
     _, headers = register()
     agents["proposals"] = [ScheduleProposal(tasks=[new("Soon", 1, 2), new("Next month", 24 * 30, 24 * 30 + 1)])]
-    prompt(client, headers)
+    plan(headers)
     assert [t["name"] for t in client.get("/task/week", headers=headers).json()] == ["Soon"]

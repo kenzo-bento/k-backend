@@ -13,6 +13,7 @@ No test talks to Google or to a model: Google is replaced by
 ``FakeCalendar`` and the agent pipeline by stubs.
 """
 
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -117,6 +118,30 @@ def conn():
 def now() -> datetime:
     """The current instant, truncated to the minute for readable times."""
     return datetime.now(UTC).replace(second=0, microsecond=0)
+
+
+@pytest.fixture
+def sse_events():
+    """Parse a Server-Sent Events response body into [(event, data), ...].
+
+    ``data`` is the JSON-decoded payload. /prompt streams its progress this
+    way, so its tests read the whole stream and inspect the events.
+    """
+
+    def parse(response) -> list[tuple[str, object]]:
+        events = []
+        for block in response.text.replace("\r\n", "\n").split("\n\n"):
+            event, data_lines = "message", []
+            for line in block.splitlines():
+                if line.startswith("event:"):
+                    event = line[len("event:"):].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[len("data:"):].lstrip())
+            if data_lines:
+                events.append((event, json.loads("\n".join(data_lines))))
+        return events
+
+    return parse
 
 
 # --- users and tasks --------------------------------------------------------

@@ -1,6 +1,7 @@
 """HTTP behaviour of the task, profile and prompt routers."""
 
 from datetime import datetime, time, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -131,35 +132,97 @@ def test_delete_profile(client_for, stub):
 
 # --- /prompt -------------------------------------------------------------------
 
+class FakeConn:
+    """Stands in for the connection /prompt opens for its own pipeline."""
+
+    closed = False
+
+    def close(self):
+        self.closed = True
+
+
 @pytest.fixture
 def prompt_result(monkeypatch):
-    def set_result(result):
-        async def create(conn, prompt, user_id, timezone):
+    """Stub service.prompt.create; the stub reports ``stages`` then returns or raises ``result``.
+
+    Returns a recorder holding the call's arguments and the connection the
+    route opened.
+    """
+
+    def set_result(result, stages=()):
+        recorder = SimpleNamespace(call=None, conn=None)
+
+        def get_db():
+            recorder.conn = FakeConn()
+            return recorder.conn
+
+        async def create(conn, prompt, user_id, timezone, on_status=None):
+            recorder.call = (prompt.input, user_id, timezone)
+            for stage in stages:
+                await on_status(stage)
             if isinstance(result, BaseException):
                 raise result
-            set_result.call = (prompt.input, user_id, timezone)
             return result
 
+        monkeypatch.setattr(web_prompt, "get_db", get_db)
         monkeypatch.setattr(prompt_service, "create", create)
-        return set_result
+        return recorder
 
     return set_result
 
 
-def test_prompt(client_for, prompt_result):
-    recorder = prompt_result([TASK])
-    response = client_for(web_prompt.router).post("/prompt", json={"input": "plan my week"})
-    assert response.status_code == 201
-    assert [t["id"] for t in response.json()] == [5]
+def post_prompt(client, text="plan my week"):
+    return client.post("/prompt", json={"input": text})
+
+
+def test_prompt_streams_status_then_the_tasks(client_for, prompt_result, sse_events):
+    recorder = prompt_result([TASK], stages=["characterizing", "scheduling", "reviewing"])
+
+    response = post_prompt(client_for(web_prompt.router))
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = sse_events(response)
+    assert [name for name, _ in events] == ["status", "status", "status", "complete"]
+    assert [data["stage"] for _, data in events[:3]] == ["characterizing", "scheduling", "reviewing"]
+    assert [t["id"] for t in events[-1][1]["tasks"]] == [5]
     assert recorder.call == ("plan my week", 1, "Europe/London")
+    assert recorder.conn.closed
 
 
-def test_prompt_when_agents_give_up_is_503(client_for, prompt_result):
-    prompt_result(RuntimeError("No agent produced a usable proposal"))
-    response = client_for(web_prompt.router).post("/prompt", json={"input": "x"})
-    assert response.status_code == 503
+def test_prompt_when_agents_give_up_streams_an_error(client_for, prompt_result, sse_events):
+    recorder = prompt_result(RuntimeError("No agent produced a usable proposal"), stages=["characterizing"])
+
+    events = sse_events(post_prompt(client_for(web_prompt.router), "x"))
+
+    assert events == [
+        ("status", {"stage": "characterizing"}),
+        ("error", {"message": "No agent produced a usable proposal"}),
+    ]
+    assert recorder.conn.closed
 
 
-def test_prompt_duplicate_is_409(client_for, prompt_result):
+def test_prompt_duplicate_streams_an_error(client_for, prompt_result, sse_events):
     prompt_result(Duplicate(msg="dup"))
-    assert client_for(web_prompt.router).post("/prompt", json={"input": "x"}).status_code == 409
+    events = sse_events(post_prompt(client_for(web_prompt.router), "x"))
+    assert events == [("error", {"message": "dup"})]
+
+
+def test_prompt_unexpected_failure_streams_a_generic_error(client_for, prompt_result, sse_events, caplog):
+    recorder = prompt_result(ValueError("connection string with a password in it"))
+
+    events = sse_events(post_prompt(client_for(web_prompt.router), "x"))
+
+    assert events == [("error", {"status": 500, "message": "Something went wrong while planning."})]
+    assert "password" not in str(events)
+    assert "Prompt pipeline failed for user 1" in caplog.text
+    assert recorder.conn.closed
+
+
+def test_prompt_requires_auth(client_for):
+    client = client_for(web_prompt.router, authed=False)
+    assert client.post("/prompt", json={"input": "x"}).status_code == 401
+
+
+def test_prompt_validates_input_before_streaming(client_for):
+    assert client_for(web_prompt.router).post("/prompt", json={}).status_code == 422
