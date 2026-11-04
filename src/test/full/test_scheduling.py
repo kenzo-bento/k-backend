@@ -39,7 +39,7 @@ def agents(monkeypatch):
         return CharacterizedRequest(original_prompt=kwargs["user_prompt"], intent="schedule",
                                     recurring="no", requires_clarification=False)
 
-    async def scheduler(user_id, characterized, profile, feedback, tz):
+    async def scheduler(user_id, characterized, profile, feedback, tz, **kwargs):
         state["feedback"].append(list(feedback))
         state["profiles"].append(profile)
         item = state["proposals"].pop(0)
@@ -55,7 +55,7 @@ def agents(monkeypatch):
 
     # Moving displaced flexible items is an agent call too: scripted, and
     # by default it moves nothing.
-    async def repair(*args):
+    async def repair(*args, **kwargs):
         return None
 
     monkeypatch.setattr(loop, "repair_displacements", repair)

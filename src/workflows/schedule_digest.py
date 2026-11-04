@@ -1,0 +1,77 @@
+"""The user's schedule as plain lines grouped by local day, for prompts.
+
+Agents read this instead of fetching the schedule with tools: one fetch
+turn re-sends the whole conversation, and the full records carry fields
+no agent uses. Shared by the schedulers and the reviewer.
+"""
+
+from datetime import date, datetime, time, timedelta, timezone
+
+from data import Connection, get_db
+from helper.time import resolve_timezone
+from model.task import CalendarItem
+from service.calendar import get_items
+
+
+def local_date(moment: datetime, tz) -> date:
+    return moment.astimezone(tz).date()
+
+
+def line(item: CalendarItem, tz, marks: dict | None = None) -> str:
+    """``  14:00-15:30  task 42 "Essay" (flexible, work, priority 3)``,
+    with ``[mark]`` when ``marks`` names the item (keys as in
+    ``reviewing_workflow._markers``)."""
+    marks = marks or {}
+    start = item.start_time.astimezone(tz)
+    end = item.end_time.astimezone(tz)
+    if item.kind == "task":
+        ref = f"task {item.id}"
+        mark = marks.get(("task", item.id))
+    else:
+        ref = (f"occurrence of recurring task {item.recurring_task_id} "
+               f"on {item.occurrence_date.isoformat()}")
+        mark = (marks.get(("occurrence", item.recurring_task_id, item.occurrence_date))
+                or marks.get(("series", item.recurring_task_id)))
+    facts = ["fixed" if item.fixed else "flexible", item.category, f"priority {item.priority}"]
+    if item.completed:
+        facts.append("completed")
+    if item.moved:
+        facts.append("moved this week")
+    suffix = f"  [{mark}]" if mark else ""
+    return f"  {start:%H:%M}-{end:%H:%M}  {ref} \"{item.name}\" ({', '.join(facts)}){suffix}"
+
+
+def render(conn: Connection, user_id: int, tz, days: list[date], marks: dict | None = None) -> str:
+    """Every item starting on one of ``days`` (local), grouped by day."""
+    if not days:
+        return "(No days.)"
+    start = datetime.combine(days[0], time(), tzinfo=tz).astimezone(timezone.utc)
+    end = datetime.combine(days[-1] + timedelta(days=1), time(), tzinfo=tz).astimezone(timezone.utc)
+    items = get_items(conn, user_id, start, end)
+
+    wanted = set(days)
+    by_day: dict[date, list[CalendarItem]] = {day: [] for day in days}
+    for item in items:
+        day = local_date(item.start_time, tz)
+        if day in wanted:
+            by_day[day].append(item)
+
+    lines = []
+    for day in days:
+        lines.append(f"{day:%a %Y-%m-%d}")
+        entries = sorted(by_day[day], key=lambda item: item.start_time)
+        lines.extend(line(item, tz, marks) for item in entries)
+        if not entries:
+            lines.append("  (nothing scheduled)")
+    return "\n".join(lines)
+
+
+def upcoming(user_id: int, tz_name: str, days: int = 7) -> str:
+    """The next ``days`` local days, starting today."""
+    tz = resolve_timezone(tz_name)
+    today = datetime.now(tz).date()
+    conn = get_db()
+    try:
+        return render(conn, user_id, tz, [today + timedelta(days=i) for i in range(days)])
+    finally:
+        conn.close()

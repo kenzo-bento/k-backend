@@ -74,6 +74,11 @@ async def generate_schedule(
     # The overlaps that sank the latest attempt, for the failure message.
     conflicts: list[str] = []
     parsed_any = False
+    # The last proposal an attempt produced: a retry revises it.
+    previous: ScheduleProposal | None = None
+    # Verdicts by proposal: an attempt that comes back with exactly the
+    # same proposal gets the same review without asking again.
+    reviews: dict[str, ReviewResult] = {}
 
     # The stored profile does not change between attempts, so it is read
     # once, on a short-lived connection that is closed before any agent runs.
@@ -109,7 +114,8 @@ async def generate_schedule(
         #    profile. characterized.recurring picks the task scheduler, the
         #    recurring scheduler, or both in parallel; see
         #    workflows.scheduling_workflow.
-        proposal = await run_scheduler(user_id, characterized, profile, feedback, tz_name)
+        proposal = await run_scheduler(user_id, characterized, profile, feedback, tz_name,
+                                       attempt=attempt, previous=previous)
 
         if not isinstance(proposal, ScheduleProposal):
             feedback = [
@@ -122,6 +128,7 @@ async def generate_schedule(
             continue
 
         parsed_any = True
+        previous = proposal
 
         # 3. Independently validate before requesting review.
         # This validator must be deterministic Python, not an LLM.
@@ -141,10 +148,12 @@ async def generate_schedule(
         #     then judge the proposal with the moves included.
         if not validation.valid and validation.displaced:
             repaired = await repair_displacements(
-                user_id, characterized, profile, feedback, tz_name, proposal, validation.displaced
+                user_id, characterized, profile, feedback, tz_name, proposal, validation.displaced,
+                attempt=attempt,
             )
             if isinstance(repaired, ScheduleProposal):
                 proposal = repaired
+                previous = proposal
                 validation = await validate(proposal)
 
         if not validation.valid:
@@ -162,8 +171,14 @@ async def generate_schedule(
 
         if on_status:
             await on_status("reviewing")
-        # 4. Ask the reviewer to assess the proposed changes.
-        review = await run_reviewer(user_prompt, profile, proposal, feedback, user_id, tz_name)
+        # 4. Ask the reviewer to assess the proposed changes, unless this
+        #    exact proposal was already reviewed.
+        key = proposal.model_dump_json()
+        review = reviews.get(key)
+        if review is None:
+            review = await run_reviewer(user_prompt, profile, proposal, feedback, user_id, tz_name)
+            if isinstance(review, ReviewResult):
+                reviews[key] = review
 
         if not isinstance(review, ReviewResult):
             feedback = [

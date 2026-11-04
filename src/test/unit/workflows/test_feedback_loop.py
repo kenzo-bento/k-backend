@@ -39,13 +39,14 @@ def agents(monkeypatch):
         "validation": [ValidationResult(valid=True)] * loop.MAX_ATTEMPTS,
     }
     seen = {"scheduler_feedback": [], "characterizer_calls": 0, "reviewer_calls": 0,
-            "scheduler_profiles": [], "reviewer_profiles": []}
+            "scheduler_profiles": [], "reviewer_profiles": [], "scheduler_calls": []}
 
     async def characterizer(**kwargs):
         seen["characterizer_calls"] += 1
         return script["characterizer"].pop(0)
 
-    async def scheduler(user_id, characterized, profile, feedback, tz):
+    async def scheduler(user_id, characterized, profile, feedback, tz, **kwargs):
+        seen["scheduler_calls"].append(kwargs)
         seen["scheduler_feedback"].append(list(feedback))
         seen["scheduler_profiles"].append(profile)
         return script["scheduler"].pop(0)
@@ -238,7 +239,7 @@ def test_displaced_items_are_moved_and_the_repaired_proposal_rechecked(agents, m
     repaired = proposal("repaired")
     calls = []
 
-    async def repair(user_id, characterized, profile, feedback, tz, original, displaced):
+    async def repair(user_id, characterized, profile, feedback, tz, original, displaced, **kwargs):
         calls.append((names(original), displaced))
         return repaired
 
@@ -254,7 +255,7 @@ def test_displaced_items_are_moved_and_the_repaired_proposal_rechecked(agents, m
 def test_a_failed_repair_counts_as_a_failed_attempt(agents, monkeypatch):
     script, seen = agents
 
-    async def repair(*args):
+    async def repair(*args, **kwargs):
         return None
 
     monkeypatch.setattr(loop, "repair_displacements", repair)
@@ -268,10 +269,32 @@ def test_a_failed_repair_counts_as_a_failed_attempt(agents, monkeypatch):
 def test_no_repair_without_displaced_items(agents, monkeypatch):
     script, _ = agents
 
-    async def repair(*args):
+    async def repair(*args, **kwargs):
         raise AssertionError("repair should not run")
 
     monkeypatch.setattr(loop, "repair_displacements", repair)
     script["validation"] = [ValidationResult(valid=False, issues=["fixed overlaps fixed"]),
                             ValidationResult(valid=True), ValidationResult(valid=True)]
     assert names(generate(script)) == ["attempt 2"]
+
+
+def test_an_identical_proposal_is_not_reviewed_twice(agents):
+    script, seen = agents
+    same = proposal("same")
+    script["scheduler"] = [same, same.model_copy(deep=True), proposal("different")]
+    script["reviewer"] = [REJECTED, APPROVED]
+
+    assert names(generate(script)) == ["different"]
+    assert seen["reviewer_calls"] == 2
+
+
+def test_attempts_are_numbered_and_a_retry_revises_the_previous_proposal(agents):
+    script, seen = agents
+    script["reviewer"] = [REJECTED, APPROVED]
+
+    generate(script)
+
+    first, second = seen["scheduler_calls"]
+    assert (first["attempt"], first["previous"]) == (1, None)
+    assert second["attempt"] == 2
+    assert [t.name for t in second["previous"].tasks] == ["attempt 1"]

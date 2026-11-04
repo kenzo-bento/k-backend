@@ -36,7 +36,7 @@ def agents(monkeypatch):
         return CharacterizedRequest(original_prompt=kwargs["user_prompt"], intent="schedule",
                                     recurring="no", requires_clarification=False)
 
-    async def scheduler(user_id, characterized, profile, feedback, tz):
+    async def scheduler(user_id, characterized, profile, feedback, tz, **kwargs):
         state["feedback"].append(list(feedback))
         return state["proposals"].pop(0)
 
@@ -49,7 +49,7 @@ def agents(monkeypatch):
 
     # Moving displaced flexible items: scripted like the scheduler; with no
     # script it moves nothing. Items are callables taking the proposal.
-    async def repair(user_id, characterized, profile, feedback, tz, proposal, displaced):
+    async def repair(user_id, characterized, profile, feedback, tz, proposal, displaced, **kwargs):
         state["displaced"].append(displaced)
         return state["repairs"].pop(0)(proposal) if state["repairs"] else None
 

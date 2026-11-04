@@ -1,8 +1,9 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from langchain.tools import tool, ToolRuntime
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from agents.factory import AgentContext
 import data.recurring as recurring_data
@@ -18,30 +19,80 @@ from service.calendar import as_task, load_items, synthetic_id
 from service.recurring import expand
 from schemas.schedule import TaskProposal
 
-@tool
-def get_task_history(runtime: ToolRuntime[AgentContext]) -> list[Task]:
-    """Retrieve all existing tasks belonging to the current user.
+class ScheduleItem(BaseModel):
+    """One task or occurrence, with only the fields the agents use.
 
-    This is the authoritative source for existing task records.
-    Returns task IDs, names, scheduled start/end times, categories,
-    fixed status, completion status, and other available task fields.
-    All datetimes are stored in UTC and must be converted to the
-    user's timezone before interpreting local dates or times.
-
-    Call this tool before proposing schedule changes. Use the returned
-    records to avoid duplicate tasks and identify existing tasks that
-    may need updates. Never invent task IDs or assume tasks exist when
-    they are absent from the returned records.
+    The full records carry bookkeeping (Google event ids, projects,
+    timestamps) that cost tokens on every call without informing a plan.
     """
-    user_id = int(runtime.context['user_id'])
-    conn = get_db()
-    try:
-        return data.get_all(conn, user_id)
-    finally:
-        conn.close()
 
-# How far ahead get_all_future_tasks expands recurring occurrences.
-FUTURE_WINDOW = timedelta(weeks=8)
+    kind: Literal["task", "occurrence"]
+    id: int | None = None
+    recurring_task_id: int | None = None
+    occurrence_date: date | None = None
+    name: str
+    start_time: datetime
+    end_time: datetime
+    completed: bool
+    fixed: bool
+    category: str
+    priority: int
+    moved: bool = False
+
+    @classmethod
+    def of(cls, item: CalendarItem) -> "ScheduleItem":
+        return cls(**item.model_dump(include=set(cls.model_fields)))
+
+
+# Windows for the data tools: the default span, and the most one call may
+# ask for. Unbounded lookups returned up to 345,000 characters.
+DEFAULT_AHEAD = timedelta(days=28)
+MAX_SPAN = timedelta(weeks=8)
+DEFAULT_HISTORY_DAYS = 56
+
+
+def _window(runtime, start_date: date | None, end_date: date | None, default_start: date,
+            default_span: timedelta) -> tuple[datetime, datetime]:
+    """The UTC range for local ``start_date``..``end_date`` (inclusive),
+    defaulted and clamped to ``MAX_SPAN``."""
+    tz = resolve_timezone(runtime.context.get('timezone'))
+    first = start_date or default_start
+    last = end_date or (first + default_span - timedelta(days=1))
+    if last < first:
+        first, last = last, first
+    last = min(last, first + MAX_SPAN - timedelta(days=1))
+    start = datetime.combine(first, time(), tzinfo=tz)
+    end = datetime.combine(last + timedelta(days=1), time(), tzinfo=tz)
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
+def _today(runtime) -> date:
+    return datetime.now(resolve_timezone(runtime.context.get('timezone'))).date()
+
+
+@tool
+def get_task_history(
+    runtime: ToolRuntime[AgentContext],
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[ScheduleItem]:
+    """Retrieve the user's tasks and recurring occurrences between two local
+    dates (inclusive), to study how they actually spend their time.
+
+    Defaults to the last eight weeks through four weeks ahead. A range you
+    give covers at most eight weeks; call again for an earlier range if
+    you need it. Returns ids, names, UTC start/end times, category, priority
+    and whether each item was fixed, completed or moved. Never invent task
+    ids or assume a task exists when it isn't returned.
+    """
+    today = _today(runtime)
+    if start_date is None and end_date is None:
+        first = today - timedelta(days=DEFAULT_HISTORY_DAYS)
+        start, _ = _window(runtime, first, None, first, MAX_SPAN)
+        _, end = _window(runtime, today, None, today, DEFAULT_AHEAD)
+    else:
+        start, end = _window(runtime, start_date, end_date, today - timedelta(days=DEFAULT_HISTORY_DAYS), MAX_SPAN)
+    return [ScheduleItem.of(item) for item in load_items(int(runtime.context['user_id']), start, end)]
 
 
 @tool
@@ -176,23 +227,24 @@ def _apply_proposal(existing: list[Task], schedule: TaskProposal, tz: ZoneInfo) 
     return list(tasks.values())
 
 @tool
-def get_all_future_tasks(runtime: ToolRuntime[AgentContext]) -> list[CalendarItem]:
-    """Retrieve everything on the user's schedule that hasn't ended yet:
-    every future one-off task, and occurrences of recurring tasks for the
-    next eight weeks (see get_next_week_tasks for the fields).
+def get_all_future_tasks(
+    runtime: ToolRuntime[AgentContext],
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[ScheduleItem]:
+    """Retrieve what is on the user's schedule between two local dates
+    (inclusive): one-off tasks and occurrences of recurring tasks (see
+    get_next_week_tasks for the fields). Times are UTC.
 
-    Recurring tasks repeat beyond those eight weeks; call
-    get_recurring_tasks before placing anything further out.
+    Defaults to today through the next four weeks. One call covers at most
+    eight weeks; ask for a later range when you place work further out.
+    Recurring tasks repeat beyond any range; call get_recurring_tasks
+    before placing anything far ahead.
     """
-    user_id = int(runtime.context['user_id'])
-    now = datetime.now(timezone.utc)
-    conn = get_db()
-    try:
-        tasks = [CalendarItem.from_task(task) for task in data.get_future_tasks(conn, user_id)]
-        occurrences = [CalendarItem.from_occurrence(o) for o in expand(conn, user_id, now, now + FUTURE_WINDOW)]
-    finally:
-        conn.close()
-    return sorted([*tasks, *occurrences], key=lambda item: item.start_time)
+    today = _today(runtime)
+    start, end = _window(runtime, start_date, end_date, today, DEFAULT_AHEAD)
+    start = max(start, datetime.now(timezone.utc)) if start_date is None else start
+    return [ScheduleItem.of(item) for item in load_items(int(runtime.context['user_id']), start, end)]
 
 @tool
 def get_recurring_tasks(runtime: ToolRuntime[AgentContext]) -> list[RecurringTask]:

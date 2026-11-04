@@ -6,6 +6,11 @@ scheduler, ``"yes"`` only the recurring scheduler, and ``"both"`` runs the
 two in parallel. Their parts are combined into one ScheduleProposal, so the
 validator, the reviewer and the writer see a single proposal either way.
 
+Cost: attempt 1 runs the Sonnet schedulers and retries the Opus ones; both
+get the next seven days of the schedule in their prompt instead of
+fetching it; and a retry revises the previous proposal rather than
+starting over.
+
 When the proposal puts a fixed item over flexible ones (a new fixed
 series over a flexible task, say), the validator lists them as displaced
 and ``repair_displacements`` asks the schedulers to move just those out of
@@ -18,19 +23,31 @@ import asyncio
 import logging
 from datetime import datetime
 
-from agents.recurring_scheduler import recurring_scheduler_agent
-from agents.scheduler import scheduler_agent
+from agents.recurring_scheduler import recurring_scheduler_agent, recurring_scheduler_agent_fast
+from agents.scheduler import scheduler_agent, scheduler_agent_fast
 from helper.json import to_json
 from helper.time import resolve_timezone
 from schemas.characterized_request import CharacterizedRequest
 from schemas.schedule import RecurringProposal, ScheduleProposal, TaskProposal
 from validation.schedule import Displaced
+from workflows.schedule_digest import upcoming
+
+# Days of schedule every scheduler prompt includes; tools cover the rest.
+DIGEST_DAYS = 7
 
 logger = logging.getLogger(__name__)
 
 
-def _shared_context(characterized, profile_summary, feedback) -> str:
-    return f"""
+def _agents(attempt: int):
+    """(task scheduler, recurring scheduler) for an attempt: Sonnet first,
+    Opus once an attempt has failed."""
+    if attempt <= 1:
+        return scheduler_agent_fast, recurring_scheduler_agent_fast
+    return scheduler_agent, recurring_scheduler_agent
+
+
+def _shared_context(characterized, profile_summary, feedback, digest=None, previous=None) -> str:
+    context = f"""
     User's characterized request:
     {to_json(characterized)}
 
@@ -40,6 +57,21 @@ def _shared_context(characterized, profile_summary, feedback) -> str:
     Feedback from previous review attempts:
     {feedback or "None. This is the initial attempt."}
     """
+    if digest:
+        context += f"""
+    The user's schedule for the next {DIGEST_DAYS} days, in local time, read
+    from the database (authoritative; ids are real). Use it instead of
+    fetching these days; call the task tools only for days beyond it:
+    {digest}
+    """
+    if previous is not None:
+        context += f"""
+    Your previous proposal for this request, which was rejected for the
+    reasons in the feedback above. Revise it: fix what the feedback names
+    and keep everything else as it was, rather than starting over:
+    {to_json(previous)}
+    """
+    return context
 
 
 async def _invoke(agent, prompt: str, user_id, tz_name):
@@ -50,9 +82,10 @@ async def _invoke(agent, prompt: str, user_id, tz_name):
     return result.get("structured_response")
 
 
-async def run_task_scheduler(user_id, characterized, profile_summary, feedback, tz_name):
+async def run_task_scheduler(user_id, characterized, profile_summary, feedback, tz_name, *,
+                             attempt=1, digest=None, previous=None):
     """Ask the task scheduler for its TaskProposal (or whatever it returned)."""
-    prompt = _shared_context(characterized, profile_summary, feedback) + """
+    prompt = _shared_context(characterized, profile_summary, feedback, digest, previous) + """
     Propose the required changes to individual tasks.
 
     Return a TaskProposal containing:
@@ -75,18 +108,19 @@ async def run_task_scheduler(user_id, characterized, profile_summary, feedback, 
     create tasks for series this request sets up, and do not schedule other
     work at the times it gives for them.
 
-    Use your tools to inspect task history, availability,
-    validate constraints, and score the proposal.
+    Use your tools only for what the request doesn't already give you. The
+    application validates your proposal after you return it.
 
     Do not modify the database. Return only the proposal.
     """
-    return await _invoke(scheduler_agent, prompt, user_id, tz_name)
+    return await _invoke(_agents(attempt)[0], prompt, user_id, tz_name)
 
 
-async def run_recurring_scheduler(user_id, characterized, profile_summary, feedback, tz_name):
+async def run_recurring_scheduler(user_id, characterized, profile_summary, feedback, tz_name, *,
+                                  attempt=1, digest=None, previous=None):
     """Ask the recurring scheduler for its RecurringProposal (or whatever it returned)."""
     today = datetime.now(resolve_timezone(tz_name)).date()
-    prompt = _shared_context(characterized, profile_summary, feedback) + f"""
+    prompt = _shared_context(characterized, profile_summary, feedback, digest, previous) + f"""
     Today is {today.strftime("%A")} {today.isoformat()} in the user's
     timezone, {tz_name}.
 
@@ -106,7 +140,16 @@ async def run_recurring_scheduler(user_id, characterized, profile_summary, feedb
 
     Do not modify the database. Return only the proposal.
     """
-    return await _invoke(recurring_scheduler_agent, prompt, user_id, tz_name)
+    return await _invoke(_agents(attempt)[1], prompt, user_id, tz_name)
+
+
+def _part(proposal: ScheduleProposal | None, model):
+    """``model``'s part of ``proposal`` (TaskProposal or RecurringProposal),
+    or None when there is none or it is empty."""
+    if proposal is None:
+        return None
+    part = model(**{name: getattr(proposal, name) for name in model.model_fields})
+    return part if any(getattr(part, name) for name in model.model_fields) else None
 
 
 async def run_scheduler(
@@ -115,9 +158,16 @@ async def run_scheduler(
     profile_summary,
     feedback,
     tz_name,
+    *,
+    attempt: int = 1,
+    previous: ScheduleProposal | None = None,
 ) -> ScheduleProposal | None:
     """Run the scheduler(s) ``characterized.recurring`` calls for and
     combine their parts.
+
+    ``attempt`` picks the model (Sonnet first, Opus on retries).
+    ``previous`` is the last attempt's proposal: each scheduler revises its
+    own part of it instead of planning from scratch.
 
     Returns None if any scheduler that ran didn't return a valid proposal,
     so the feedback loop retries the attempt.
@@ -126,11 +176,16 @@ async def run_scheduler(
     runs_tasks = route in ("no", "both")
     runs_recurring = route in ("yes", "both")
 
+    digest = upcoming(user_id, tz_name, DIGEST_DAYS)
+    shared = dict(attempt=attempt, digest=digest)
+
     calls = []
     if runs_tasks:
-        calls.append(run_task_scheduler(user_id, characterized, profile_summary, feedback, tz_name))
+        calls.append(run_task_scheduler(user_id, characterized, profile_summary, feedback, tz_name,
+                                        previous=_part(previous, TaskProposal), **shared))
     if runs_recurring:
-        calls.append(run_recurring_scheduler(user_id, characterized, profile_summary, feedback, tz_name))
+        calls.append(run_recurring_scheduler(user_id, characterized, profile_summary, feedback, tz_name,
+                                             previous=_part(previous, RecurringProposal), **shared))
 
     # Both at once for "both"; neither sees the other's proposal.
     results = await asyncio.gather(*calls)
@@ -184,7 +239,7 @@ def _describe_single(item: Displaced, tz_name: str) -> str:
 
 
 async def run_task_repair(user_id, characterized, profile_summary, feedback, tz_name,
-                          proposal: ScheduleProposal, singles: list[Displaced]):
+                          proposal: ScheduleProposal, singles: list[Displaced], *, attempt=1):
     """Ask the task scheduler to move only ``singles`` out of the way."""
     items = "\n".join(_describe_single(item, tz_name) for item in singles)
     prompt = _shared_context(characterized, profile_summary, feedback) + f"""
@@ -210,11 +265,11 @@ async def run_task_repair(user_id, characterized, profile_summary, feedback, tz_
 
     Do not modify the database. Return only the proposal.
     """
-    return await _invoke(scheduler_agent, prompt, user_id, tz_name)
+    return await _invoke(_agents(attempt)[0], prompt, user_id, tz_name)
 
 
 async def run_recurring_repair(user_id, characterized, profile_summary, feedback, tz_name,
-                               proposal: ScheduleProposal, whole: dict[int, list[Displaced]]):
+                               proposal: ScheduleProposal, whole: dict[int, list[Displaced]], *, attempt=1):
     """Ask the recurring scheduler to move the flexible series in ``whole``."""
     lines = []
     for rule_id, items in whole.items():
@@ -243,7 +298,7 @@ async def run_recurring_repair(user_id, characterized, profile_summary, feedback
 
     Do not modify the database. Return only the proposal.
     """
-    return await _invoke(recurring_scheduler_agent, prompt, user_id, tz_name)
+    return await _invoke(_agents(attempt)[1], prompt, user_id, tz_name)
 
 
 async def repair_displacements(
@@ -254,6 +309,8 @@ async def repair_displacements(
     tz_name,
     proposal: ScheduleProposal,
     displaced: list[Displaced],
+    *,
+    attempt: int = 1,
 ) -> ScheduleProposal | None:
     """``proposal`` plus moves that clear ``displaced`` out of the way.
 
@@ -269,10 +326,10 @@ async def repair_displacements(
     calls = []
     if singles:
         calls.append(run_task_repair(user_id, characterized, profile_summary, feedback,
-                                     tz_name, proposal, singles))
+                                     tz_name, proposal, singles, attempt=attempt))
     if whole:
         calls.append(run_recurring_repair(user_id, characterized, profile_summary, feedback,
-                                          tz_name, proposal, whole))
+                                          tz_name, proposal, whole, attempt=attempt))
     results = await asyncio.gather(*calls)
 
     task_part = results.pop(0) if singles else TaskProposal()

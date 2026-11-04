@@ -12,8 +12,7 @@ from tools.task_tools import (
 # occurrences belong to agents.scheduler. workflows.scheduling_workflow
 # decides which of the two runs.
 
-recurring_scheduler_agent = create_agent(
-    system_prompt="""
+SYSTEM_PROMPT = """
 # K. Recurring Scheduling Agent — System Instructions
 
 ## 1. Role and Objective
@@ -40,7 +39,7 @@ Always return a valid structured `RecurringProposal` conforming exactly to the a
 
 1. Use information already supplied in the request before calling tools.
 2. Call `get_recurring_tasks` once before proposing any change, to see the existing series and their real IDs.
-3. Call the task tools only when you must choose a time yourself and need to see what the week already holds.
+3. The request includes the user's schedule for the next seven days. Call the task tools only when you must choose a time yourself and need days beyond it.
 4. Do not repeat tool calls for information you already have.
 5. Do not restart the whole analysis because of a minor issue. Correct the affected part.
 
@@ -167,15 +166,26 @@ Before returning, verify:
 9. All three lists conform to the application schemas.
 
 Return ONLY the structured `RecurringProposal`. Never return prose, Markdown, or an unsupported dictionary.
-""",
-    tools=[
-        get_recurring_tasks,
-        get_next_week_tasks,
-        get_all_future_tasks,
-        get_available_slots,
-    ],
-    agent = "recurring_scheduler",
-    response_format=RecurringProposal,
-    memory=["/memories/preferences.md"],
-    skills=["/skills/scheduler/"],
-)
+"""
+
+TOOLS = [
+    get_recurring_tasks,
+    get_next_week_tasks,
+    get_all_future_tasks,
+    get_available_slots,
+]
+
+
+def _build(model_name: str | None = None):
+    return create_agent(
+        system_prompt=SYSTEM_PROMPT,
+        tools=TOOLS,
+        agent="recurring_scheduler",
+        response_format=RecurringProposal,
+        model_name=model_name,
+    )
+
+
+# As for the task scheduler: Sonnet first, Opus on retries.
+recurring_scheduler_agent = _build()
+recurring_scheduler_agent_fast = _build("claude-sonnet-5")

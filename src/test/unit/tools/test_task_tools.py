@@ -139,3 +139,34 @@ def test_uses_the_stored_profile(conn, user, local):
 
 def test_without_a_profile_preferences_are_unmeasured(user, local):
     assert score(user, ScheduleProposal(tasks=[new(local, 0, 9)]))["preference_alignment"] is None
+
+
+# --- windows and trimmed fields -----------------------------------------------
+
+def test_future_tasks_default_to_four_weeks_and_trim_fields(user, make_task):
+    soon = make_task(user.user_id, "Soon", hours=24)
+    make_task(user.user_id, "Later", hours=24 * 40)
+
+    items = task_tools.get_all_future_tasks.func(runtime(user))
+
+    assert [item.name for item in items] == ["Soon"]
+    assert items[0].id == soon.id
+    assert "source" not in items[0].model_dump() and "project_id" not in items[0].model_dump()
+
+
+def test_future_tasks_take_a_window_and_clamp_it(user, make_task, local):
+    make_task(user.user_id, "Later", hours=24 * 40)
+    start = local(0, 0).date()
+    found = task_tools.get_all_future_tasks.func(runtime(user), start, start + timedelta(days=60))
+    assert [item.name for item in found] == ["Later"]
+
+    clamped = task_tools.get_all_future_tasks.func(runtime(user), start, start + timedelta(days=400))
+    assert [item.name for item in clamped] == ["Later"]  # within the first eight weeks
+    far = task_tools.get_all_future_tasks.func(runtime(user), start + timedelta(days=60), start + timedelta(days=400))
+    assert far == []
+
+
+def test_history_defaults_to_eight_weeks_back(user, make_task):
+    make_task(user.user_id, "Recent", hours=-24 * 10)
+    make_task(user.user_id, "Ancient", hours=-24 * 90)
+    assert [item.name for item in task_tools.get_task_history.func(runtime(user))] == ["Recent"]

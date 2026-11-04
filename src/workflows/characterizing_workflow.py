@@ -1,13 +1,29 @@
 from agents.characterizer import characterizer_agent
+
+
+def _feedback_section(feedback) -> str:
+    if not feedback:
+        return "None. This is the first attempt."
+    return "\n".join(f"- {line}" for line in feedback)
+
+
 async def run_characterizer(user_id, tz_name, feedback, user_prompt):
+    """Read ``user_prompt`` as a CharacterizedRequest.
+
+    On a retry, ``feedback`` holds why earlier attempts were rejected; it is
+    in the prompt so a misreading is corrected, not repeated.
+    """
     characterizer_result = await characterizer_agent.ainvoke(
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": f"""
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"""
     User's request:
     {user_prompt}
+
+    Feedback from earlier attempts at this request:
+    {_feedback_section(feedback)}
 
     Interpret the request as a CharacterizedRequest.
 
@@ -15,12 +31,10 @@ async def run_characterizer(user_id, tz_name, feedback, user_prompt):
     correct that reading. Do not invent tasks, deadlines, or constraints,
     and do not resolve material ambiguities silently.
     """,
-                    }
-                ]
-            },
-            context={"user_id": str(user_id), "timezone": tz_name, 'feed_back': feedback},
-        )
+                }
+            ]
+        },
+        context={"user_id": str(user_id), "timezone": tz_name},
+    )
 
-    characterized = characterizer_result.get("structured_response")
-
-    return characterized
+    return characterizer_result.get("structured_response")

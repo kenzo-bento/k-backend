@@ -2,8 +2,6 @@ from agents.factory import create_agent
 from schemas.schedule import TaskProposal
 from tools.schedule_tools import (
     get_available_slots,
-    validate_schedule,
-    score_schedule,
 )
 from tools.task_tools import (
     get_next_week_tasks,
@@ -16,8 +14,7 @@ from tools.task_tools import (
 # task. Recurring series themselves belong to agents.recurring_scheduler;
 # workflows.scheduling_workflow decides which of the two runs.
 
-scheduler_agent = create_agent(
-    system_prompt="""
+SYSTEM_PROMPT = """
 # K. Scheduling Agent — System Instructions
 
 ## 1. Role and Objective
@@ -47,14 +44,14 @@ Minimize unnecessary reasoning, tool calls, and repeated analysis while preservi
 
 Follow these rules:
 
-1. Use information already supplied in the agent context before calling tools.
+1. Use information already supplied in the request before calling tools. The request includes the user's schedule for the next seven days; call the task tools only for days beyond it.
 2. Do not retrieve information that is already available in the current context.
 3. Do not reread the behavioral preference profile if its contents have already been supplied.
 4. Retrieve missing information only when it materially affects the proposal.
 5. Batch independent read operations when supported by the available tools.
 6. Do not repeatedly retrieve the same task history, routine, or availability information.
 7. Do not call tools to verify information that is already authoritative in the supplied context.
-8. Do not repeatedly calculate scheduling scores unless a comparison is necessary.
+8. Call `get_quality_of_schedule` at most once, and only when you are choosing between real alternatives. It is limited to one call per run.
 9. Do not perform exhaustive optimization when a practical, feasible schedule has already been established.
 10. Do not invoke the reviewer repeatedly to address minor improvements.
 11. Avoid creating unnecessary intermediate tasks or proposals.
@@ -69,7 +66,7 @@ Use this execution order:
 3. Retrieve only critical missing information.
 4. Determine creations, updates, and deletions.
 5. Construct a feasible schedule.
-6. Validate the complete resulting schedule.
+6. Check the complete resulting schedule yourself. The application validates every proposal deterministically after you return it (overlaps, fixed items, ids), so don't spend tool calls validating.
 7. Return the structured proposal.
 
 Do not restart the entire planning process because of a minor issue. Correct the affected portion while preserving valid decisions.
@@ -392,7 +389,7 @@ Do not create unnecessary subtasks or duplicate existing study work.
 
 ## 10. Behavioral Preferences
 
-Use `/memories/preferences.md` when available and not already supplied in context.
+Use the behavioral profile supplied in the request.
 
 Distinguish:
 - Explicit preferences.
@@ -559,18 +556,28 @@ Use empty lists when an operation is unnecessary.
 Do not return an empty proposal when actionable work needs to be represented.
 
 The final proposal must be valid according to the application's actual Pydantic schema.
-""",
-    tools=[
-        get_next_week_tasks,
-        get_available_slots,
-        validate_schedule,
-        score_schedule,
-        get_quality_of_schedule,
-        get_all_future_tasks,
-        get_recurring_tasks,
-    ],
-    agent = "scheduler",
-    response_format=TaskProposal,
-    memory=["/memories/preferences.md"],
-    skills=["/skills/scheduler/"],
-)
+"""
+
+TOOLS = [
+    get_next_week_tasks,
+    get_available_slots,
+    get_quality_of_schedule,
+    get_all_future_tasks,
+    get_recurring_tasks,
+]
+
+
+def _build(model_name: str | None = None):
+    return create_agent(
+        system_prompt=SYSTEM_PROMPT,
+        tools=TOOLS,
+        agent="scheduler",
+        response_format=TaskProposal,
+        model_name=model_name,
+    )
+
+
+# Retries and anything hard run on the default (Opus); a first attempt
+# runs on Sonnet (workflows.scheduling_workflow picks).
+scheduler_agent = _build()
+scheduler_agent_fast = _build("claude-sonnet-5")

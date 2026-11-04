@@ -28,11 +28,12 @@ def characterized(recurring):
 @pytest.fixture
 def agents(monkeypatch):
     """Stub both schedulers; ``results`` sets what each returns, ``calls`` records which ran."""
-    state = {"results": {"tasks": TASKS, "recurring": RECURRING}, "calls": []}
+    state = {"results": {"tasks": TASKS, "recurring": RECURRING}, "calls": [], "kwargs": {}}
 
     def stub(name):
-        async def run(user_id, characterized, profile, feedback, tz):
+        async def run(user_id, characterized, profile, feedback, tz, **kwargs):
             state["calls"].append(name)
+            state["kwargs"][name] = kwargs
             return state["results"][name]
         return run
 
@@ -69,7 +70,7 @@ def test_both_run_in_parallel(monkeypatch):
     started = []
 
     def stub(name, result):
-        async def run(*args):
+        async def run(*args, **kwargs):
             started.append(name)
             # Each waits until the other has started; run one after the
             # other, this would never finish.
@@ -165,11 +166,11 @@ def test_split_moves_a_series_clashing_in_several_weeks_as_a_whole():
 def repairs(monkeypatch):
     state = {"task": TaskProposal(), "recurring": RecurringProposal(), "calls": []}
 
-    async def task_repair(user_id, characterized, profile, feedback, tz, proposal, singles):
+    async def task_repair(user_id, characterized, profile, feedback, tz, proposal, singles, **kwargs):
         state["calls"].append(("task", singles))
         return state["task"]
 
-    async def recurring_repair(user_id, characterized, profile, feedback, tz, proposal, whole):
+    async def recurring_repair(user_id, characterized, profile, feedback, tz, proposal, whole, **kwargs):
         state["calls"].append(("recurring", whole))
         return state["recurring"]
 
@@ -220,3 +221,39 @@ def test_repair_that_moves_nothing_or_fails_returns_none(repairs):
     assert repair(original, [displaced_task(42)]) is None  # empty TaskProposal
     repairs["task"] = None
     assert repair(original, [displaced_task(42)]) is None
+
+
+# --- cost: model per attempt, schedule digest, revising the last proposal ----------
+
+def test_first_attempt_uses_sonnet_and_retries_use_opus():
+    assert workflow._agents(1) == (workflow.scheduler_agent_fast, workflow.recurring_scheduler_agent_fast)
+    assert workflow._agents(2) == (workflow.scheduler_agent, workflow.recurring_scheduler_agent)
+
+
+def test_run_scheduler_passes_the_digest_attempt_and_each_part_of_the_previous_proposal(agents, monkeypatch):
+    monkeypatch.setattr(workflow, "upcoming", lambda user_id, tz, days: f"{days} days of schedule")
+    previous = ScheduleProposal.combine(TASKS, RECURRING)
+
+    asyncio.run(workflow.run_scheduler(1, characterized("both"), "profile", ["fix it"], "UTC",
+                                       attempt=2, previous=previous))
+
+    tasks, recurring = agents["kwargs"]["tasks"], agents["kwargs"]["recurring"]
+    assert tasks["digest"] == recurring["digest"] == "7 days of schedule"
+    assert tasks["attempt"] == recurring["attempt"] == 2
+    assert tasks["previous"] == TaskProposal(tasks=TASKS.tasks)
+    assert recurring["previous"] == RECURRING
+
+
+def test_a_part_the_previous_proposal_left_empty_is_not_passed(agents, monkeypatch):
+    monkeypatch.setattr(workflow, "upcoming", lambda *args: "")
+    asyncio.run(workflow.run_scheduler(1, characterized("both"), "p", [], "UTC",
+                                       previous=ScheduleProposal.combine(TASKS)))
+    assert agents["kwargs"]["recurring"]["previous"] is None
+
+
+def test_the_prompt_carries_the_digest_and_the_proposal_to_revise():
+    context = workflow._shared_context(characterized("no"), "profile", ["too late"], "Mon 2027-01-04\n  (nothing)",
+                                       TaskProposal(tasks=TASKS.tasks))
+    assert "Mon 2027-01-04" in context
+    assert "Revise it" in context and '"Essay"' in context
+    assert "Revise it" not in workflow._shared_context(characterized("no"), "profile", [], "digest")
