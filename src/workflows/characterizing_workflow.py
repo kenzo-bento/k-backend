@@ -1,4 +1,5 @@
 from agents.characterizer import characterizer_agent
+from helper.time import describe_now
 
 
 def _feedback_section(feedback) -> str:
@@ -19,6 +20,9 @@ async def run_characterizer(user_id, tz_name, feedback, user_prompt):
                 {
                     "role": "user",
                     "content": f"""
+    Now: {describe_now(tz_name)}. Resolve relative dates ("tomorrow",
+    "Friday", "next week") against this.
+
     User's request:
     {user_prompt}
 

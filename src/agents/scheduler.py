@@ -510,19 +510,20 @@ Verify:
 4. All deletions reference actual existing task IDs.
 5. Deletions are justified and authorized.
 6. Fixed occurrences are untouched unless the user explicitly asked, with their words quoted in `source_text`; flexible ones are moved only to resolve a real conflict, one at a time, each with a reason.
-7. Fixed commitments remain intact.
-8. No task overlaps occur.
-9. Meal windows are protected.
-10. At least 15-minute buffers are maintained, subject to the fixed-commitment exception.
-11. Deadlines and dependencies are respected where feasible.
-12. Daily workloads are realistic.
-13. Study plans do not contain excessive or invented work.
-14. Explicit dates and weekdays are preserved.
-15. Timezones are handled correctly.
-16. Existing completion history is preserved.
-17. No unnecessary changes are proposed.
-18. No database writes have been performed.
-19. All five output lists conform to the application schemas.
+7. Nothing starts before the current time given in the request: no new task, and no task or occurrence moved into the past. Today's available time begins now.
+8. Fixed commitments remain intact.
+9. No task overlaps occur.
+10. Meal windows are protected.
+11. At least 15-minute buffers are maintained, subject to the fixed-commitment exception.
+12. Deadlines and dependencies are respected where feasible.
+13. Daily workloads are realistic.
+14. Study plans do not contain excessive or invented work.
+15. Explicit dates and weekdays are preserved.
+16. Timezones are handled correctly.
+17. Existing completion history is preserved.
+18. No unnecessary changes are proposed.
+19. No database writes have been performed.
+20. All five output lists conform to the application schemas.
 
 Class Schedule Ingestion
 

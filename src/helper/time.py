@@ -26,3 +26,14 @@ def utc_offset_label(tz: ZoneInfo) -> str:
     sign = "+" if total_minutes >= 0 else "-"
     hours, minutes = divmod(abs(total_minutes), 60)
     return f"UTC{sign}{hours:02d}:{minutes:02d}"
+
+def describe_now(timezone: str | None, now: datetime | None = None) -> str:
+    """The user's current local date and time, for agent prompts:
+    ``Tuesday 2026-11-03 15:42 (America/New_York, UTC-05:00)``.
+
+    Agents don't know the time on their own; without it they resolve
+    "tomorrow" by guessing and can plan this morning at 3 pm.
+    """
+    tz = resolve_timezone(timezone)
+    local = (now or datetime.now(tz)).astimezone(tz)
+    return f"{local:%A %Y-%m-%d %H:%M} ({tz.key}, {utc_offset_label(tz)})"

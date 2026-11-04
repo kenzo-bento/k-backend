@@ -15,7 +15,7 @@ from agents.reviewer import reviewer_agent
 from data import get_db
 from data.task import request_to_utc, stored_to_utc
 from helper.json import to_json
-from helper.time import resolve_timezone
+from helper.time import describe_now, resolve_timezone
 from schemas.schedule import ScheduleProposal
 from workflows.schedule_digest import local_date, render
 
@@ -120,6 +120,8 @@ async def run_reviewer(prompt, profile_summary, proposal, feedback, user_id, tz_
 
     reviewer_prompt = f"""
     Review this scheduling proposal independently.
+
+    Now: {describe_now(tz_name)}.
 
     User's original request:
     {prompt}

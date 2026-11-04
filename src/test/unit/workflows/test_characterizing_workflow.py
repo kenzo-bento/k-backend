@@ -30,3 +30,8 @@ def test_feedback_from_earlier_attempts_is_in_the_prompt(monkeypatch):
 def test_first_attempt_says_there_is_no_feedback(monkeypatch):
     _, seen = run(monkeypatch, [])
     assert "None. This is the first attempt." in seen["prompt"]
+
+
+def test_the_prompt_says_what_time_it_is(monkeypatch):
+    _, seen = run(monkeypatch, [])
+    assert "Now: " in seen["prompt"] and "(UTC" in seen["prompt"]

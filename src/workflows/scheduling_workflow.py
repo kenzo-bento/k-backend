@@ -26,7 +26,7 @@ from datetime import datetime
 from agents.recurring_scheduler import recurring_scheduler_agent, recurring_scheduler_agent_fast
 from agents.scheduler import scheduler_agent, scheduler_agent_fast
 from helper.json import to_json
-from helper.time import resolve_timezone
+from helper.time import describe_now, resolve_timezone
 from schemas.characterized_request import CharacterizedRequest
 from schemas.schedule import RecurringProposal, ScheduleProposal, TaskProposal
 from validation.schedule import Displaced
@@ -46,8 +46,14 @@ def _agents(attempt: int):
     return scheduler_agent, recurring_scheduler_agent
 
 
-def _shared_context(characterized, profile_summary, feedback, digest=None, previous=None) -> str:
+def _shared_context(characterized, profile_summary, feedback, digest=None, previous=None,
+                    tz_name: str | None = None) -> str:
     context = f"""
+    Now: {describe_now(tz_name)}. Nothing may be scheduled before this: no
+    new task and no moved task or occurrence may start in the past, and
+    today's free time begins now, not at the start of the day. The
+    application rejects a proposal that breaks this.
+
     User's characterized request:
     {to_json(characterized)}
 
@@ -85,7 +91,7 @@ async def _invoke(agent, prompt: str, user_id, tz_name):
 async def run_task_scheduler(user_id, characterized, profile_summary, feedback, tz_name, *,
                              attempt=1, digest=None, previous=None):
     """Ask the task scheduler for its TaskProposal (or whatever it returned)."""
-    prompt = _shared_context(characterized, profile_summary, feedback, digest, previous) + """
+    prompt = _shared_context(characterized, profile_summary, feedback, digest, previous, tz_name) + """
     Propose the required changes to individual tasks.
 
     Return a TaskProposal containing:
@@ -120,9 +126,9 @@ async def run_recurring_scheduler(user_id, characterized, profile_summary, feedb
                                   attempt=1, digest=None, previous=None):
     """Ask the recurring scheduler for its RecurringProposal (or whatever it returned)."""
     today = datetime.now(resolve_timezone(tz_name)).date()
-    prompt = _shared_context(characterized, profile_summary, feedback, digest, previous) + f"""
+    prompt = _shared_context(characterized, profile_summary, feedback, digest, previous, tz_name) + f"""
     Today is {today.strftime("%A")} {today.isoformat()} in the user's
-    timezone, {tz_name}.
+    timezone, {tz_name}. A new series starts today at the earliest.
 
     Propose the required changes to recurring series.
 
@@ -242,7 +248,7 @@ async def run_task_repair(user_id, characterized, profile_summary, feedback, tz_
                           proposal: ScheduleProposal, singles: list[Displaced], *, attempt=1):
     """Ask the task scheduler to move only ``singles`` out of the way."""
     items = "\n".join(_describe_single(item, tz_name) for item in singles)
-    prompt = _shared_context(characterized, profile_summary, feedback) + f"""
+    prompt = _shared_context(characterized, profile_summary, feedback, tz_name=tz_name) + f"""
     K. is adding fixed commitments that take the time of some of the user's
     flexible items. Move exactly these flexible items out of the way:
 
@@ -279,7 +285,7 @@ async def run_recurring_repair(user_id, characterized, profile_summary, feedback
             f"{_local(first.end, tz_name)}, now clashes every week with \"{first.blocked_by}\""
         )
     items = "\n".join(lines)
-    prompt = _shared_context(characterized, profile_summary, feedback) + f"""
+    prompt = _shared_context(characterized, profile_summary, feedback, tz_name=tz_name) + f"""
     K. is adding fixed commitments that clash every week with some of the
     user's flexible weekly series. This repair comes from K. on the user's
     behalf: move these series as a whole even though the user didn't

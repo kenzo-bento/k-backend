@@ -257,3 +257,9 @@ def test_the_prompt_carries_the_digest_and_the_proposal_to_revise():
     assert "Mon 2027-01-04" in context
     assert "Revise it" in context and '"Essay"' in context
     assert "Revise it" not in workflow._shared_context(characterized("no"), "profile", [], "digest")
+
+
+def test_scheduler_prompts_say_what_time_it_is_and_forbid_the_past():
+    context = workflow._shared_context(characterized("no"), "profile", [], tz_name="America/New_York")
+    assert "Now: " in context and "America/New_York" in context
+    assert "Nothing may be scheduled before this" in context

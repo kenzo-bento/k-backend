@@ -76,3 +76,4 @@ def test_the_reviewer_is_asked_with_the_digest_in_its_prompt(user, make_task, mo
     assert asyncio.run(reviewing.run_reviewer("plan", "profile", proposal, [], user.user_id, "UTC")) == "review"
     assert '"Essay"' in seen["prompt"]
     assert "already passed this proposal" in seen["prompt"]
+    assert "Now: " in seen["prompt"]
