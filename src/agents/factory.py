@@ -61,8 +61,8 @@ DEEP_AGENT_TOOL_CALL_LIMIT = 40
 
 DEFAULT_MODELS = {
     "profiler": "claude-sonnet-5",
-    "scheduler": "claude-opus-5",
-    "recurring_scheduler": "claude-opus-5",
+    "scheduler": "claude-opus-5-5",
+    "recurring_scheduler": "claude-opus-5-5",
     "judge": "claude-opus-5",
 }
 FALLBACK_MODEL = "claude-haiku-5-5"
