@@ -21,9 +21,11 @@ through ``data.task`` so the validator and the writer cannot disagree.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from datetime import timezone as dt_timezone
+
+from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -40,18 +42,49 @@ from service.recurring import TIMING_FIELDS, expand_rules, is_occurrence_date, o
 SERIES_WINDOW = timedelta(weeks=8)
 
 
+class Displaced(BaseModel):
+    """A flexible item a fixed item in the proposal now overlaps.
+
+    It isn't a dead end: K. can move it out of the way
+    (workflows.scheduling_workflow.repair_displacements). ``kind`` is
+    ``"task"`` for a stored task (``task_id``) or ``"occurrence"`` for one
+    occurrence of a flexible series (``recurring_task_id`` and
+    ``occurrence_date``). ``start``/``end`` are where it is now, in UTC;
+    ``blocked_by`` names the fixed item that takes its time.
+    """
+
+    kind: Literal["task", "occurrence"]
+    name: str
+    start: datetime
+    end: datetime
+    blocked_by: str
+    task_id: int | None = None
+    recurring_task_id: int | None = None
+    occurrence_date: date | None = None
+
+
 class ValidationResult(BaseModel):
-    """Outcome of validating one proposal."""
+    """Outcome of validating one proposal.
+
+    ``issues`` are for the agents. ``conflicts`` say the same overlaps in
+    the user's words ("Lab overlaps BIO 201 on Tue Nov 10"), for when K.
+    has to tell the user it couldn't make a plan. ``displaced`` lists the
+    flexible items fixed ones push out of the way.
+    """
 
     valid: bool
     issues: list[str] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+    displaced: list[Displaced] = Field(default_factory=list)
 
 
 @dataclass(eq=False)
 class Slot:
     """An item's time range as UTC instants, plus what the checks need.
 
-    ``label`` names it in issues. ``task_id`` is set for stored tasks.
+    ``label`` names it in issues and ``name`` in the user's words.
+    ``task_id`` is set for stored tasks; ``rule_id`` and ``occurrence_date``
+    for occurrences of a stored series.
     """
 
     label: str
@@ -60,6 +93,9 @@ class Slot:
     fixed: bool
     completed: bool = False
     task_id: int | None = None
+    name: str = field(default="")
+    rule_id: int | None = None
+    occurrence_date: date | None = None
 
     def overlaps(self, other: "Slot") -> bool:
         # Back-to-back items (one ends exactly when the next starts) are fine.
@@ -158,6 +194,7 @@ async def validate_proposal(
             fixed=task.fixed,
             completed=task.completed,
             task_id=task.id,
+            name=task.name,
         )
         for task in stored
         if task.id not in deleted_ids
@@ -227,6 +264,7 @@ async def validate_proposal(
             occurrences[(rule_id, item.occurrence_date)] = Slot(
                 label=f"occurrence of recurring task {rule_id} ({rule.title}) on {item.occurrence_date.isoformat()}",
                 start=item.start_time, end=item.end_time, fixed=rule.fixed, completed=item.completed,
+                name=rule.title, rule_id=rule_id, occurrence_date=item.occurrence_date,
             )
 
     # Items the proposal places, in order, with how each reads as a subject.
@@ -277,6 +315,9 @@ async def validate_proposal(
             end=request_to_utc(move.new_end_time, tz),
             fixed=rule.fixed,
             completed=current.completed,
+            name=rule.title,
+            rule_id=key[0],
+            occurrence_date=key[1],
         )
         occurrences[key] = slot
         placed.append((slot, f"moved {slot.label}"))
@@ -293,6 +334,7 @@ async def validate_proposal(
             start=request_to_utc(task.start_time, tz),
             end=request_to_utc(task.end_time, tz),
             fixed=task.fixed,
+            name=task.name,
         )
         placed.append((slot, slot.label))
 
@@ -309,7 +351,7 @@ async def validate_proposal(
         for item in expand_rules([rule], [], now, window_end):
             slot = Slot(
                 label=f"recurring_creates[{index}] ({create.title}) occurrence on {item.occurrence_date.isoformat()}",
-                start=item.start_time, end=item.end_time, fixed=rule.fixed,
+                start=item.start_time, end=item.end_time, fixed=rule.fixed, name=create.title,
             )
             placed.append((slot, slot.label))
 
@@ -320,6 +362,9 @@ async def validate_proposal(
     blocking = [slot for slot in [*existing.values(), *occurrences.values()] if not slot.completed]
     blocking += [slot for slot, _ in placed if id(slot) not in {id(b) for b in blocking}]
 
+    conflicts: list[str] = []
+    displaced: dict[tuple, Displaced] = {}
+
     for index, (slot, subject) in enumerate(placed):
         for other in blocking:
             if other is slot or not slot.overlaps(other):
@@ -327,17 +372,64 @@ async def validate_proposal(
             # A pair of placed items is reported once, by the earlier one.
             if order.get(id(other), len(placed)) < index:
                 continue
-            issues.append(_overlap_message(slot, subject, other))
+            # A fixed item the proposal places over something flexible the
+            # proposal leaves where it is: move the flexible one.
+            movable = _displaceable(slot, other, order)
+            issues.append(_overlap_message(slot, subject, other, movable))
+            conflicts.append(_conflict_text(slot, other, tz))
+            if movable:
+                item = _displaced(other, slot)
+                key = (item.kind, item.task_id, item.recurring_task_id, item.occurrence_date)
+                displaced.setdefault(key, item)
 
-    return ValidationResult(valid=not issues, issues=issues)
+    return ValidationResult(
+        valid=not issues,
+        issues=issues,
+        conflicts=list(dict.fromkeys(conflicts)),
+        displaced=list(displaced.values()),
+    )
 
 
-def _overlap_message(slot: Slot, subject: str, other: Slot) -> str:
+def _displaceable(slot: Slot, other: Slot, order: dict[int, int]) -> bool:
+    """Whether ``other`` can be moved out of ``slot``'s way: ``slot`` is
+    fixed, and ``other`` is a flexible stored task or occurrence that the
+    proposal doesn't already place itself."""
+    return (
+        slot.fixed
+        and not other.fixed
+        and id(other) not in order
+        and (other.task_id is not None or other.rule_id is not None)
+    )
+
+
+def _displaced(other: Slot, by: Slot) -> Displaced:
+    if other.task_id is not None:
+        return Displaced(kind="task", task_id=other.task_id, name=other.name,
+                         start=other.start, end=other.end, blocked_by=by.name)
+    return Displaced(kind="occurrence", recurring_task_id=other.rule_id,
+                     occurrence_date=other.occurrence_date, name=other.name,
+                     start=other.start, end=other.end, blocked_by=by.name)
+
+
+def _overlap_message(slot: Slot, subject: str, other: Slot, movable: bool = False) -> str:
     if subject.startswith("new task[") and other.label.startswith("new task["):
-        return f"{subject.split(' (')[0]} overlaps {other.label.split(' (')[0]}"
-    if slot.task_id is not None:
-        return f"{subject} would overlap {other.described()}"
-    return f"{subject} overlaps {other.described()}"
+        message = f"{subject.split(' (')[0]} overlaps {other.label.split(' (')[0]}"
+    elif slot.task_id is not None:
+        message = f"{subject} would overlap {other.described()}"
+    else:
+        message = f"{subject} overlaps {other.described()}"
+    if movable:
+        # Say who fixes it: the fixed item keeps its time.
+        target = f"task {other.task_id}" if other.task_id is not None else "that occurrence"
+        message += f"; it is flexible, so move {target} out of the way instead"
+    return message
+
+
+def _conflict_text(slot: Slot, other: Slot, tz) -> str:
+    """The overlap in the user's words: "Lab overlaps BIO 201 on Tue Nov 10"."""
+    day = slot.start.astimezone(tz)
+    when = f"{day:%a %b} {day.day}"
+    return f"{slot.name or 'a new item'} overlaps {other.name or 'another item'} on {when}"
 
 
 def _changed_rules(

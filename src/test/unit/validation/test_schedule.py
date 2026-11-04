@@ -448,3 +448,54 @@ def test_new_series_with_room_is_valid(user, make_series):
     make_series()
     assert validate(user, tasks=[task_on(tomorrow(), 17, 18)],
                     recurring_creates=[series(title="Choir", start_time=time(19), end_time=time(21))]).valid
+
+
+# --- fixed items over flexible ones: displaced, not a dead end -------------------
+
+def test_a_fixed_series_over_a_flexible_task_lists_it_as_displaced(user, make_task, now):
+    flexible = make_task(user.user_id, name="Lab report",
+                         hours=(utc(tomorrow(), 19) - now).total_seconds() / 3600)
+
+    result = validate(user, recurring_creates=[series(title="Lab", start_time=time(19), end_time=time(21),
+                                                      fixed=True)])
+
+    assert not result.valid
+    assert [(d.kind, d.task_id, d.name, d.blocked_by) for d in result.displaced] == [
+        ("task", flexible.id, "Lab report", "Lab")]
+    [issue] = result.issues
+    assert issue.endswith(f"overlaps task {flexible.id}; it is flexible, so move task {flexible.id} "
+                          "out of the way instead")
+    [conflict] = result.conflicts
+    assert conflict.startswith("Lab overlaps Lab report on ")
+
+
+def test_a_fixed_series_over_a_flexible_series_lists_each_occurrence(user, make_series):
+    gym = make_series()  # flexible, weekly 18:00-19:00 from tomorrow
+
+    result = validate(user, recurring_creates=[series(title="Lab", start_time=time(18), end_time=time(20),
+                                                      fixed=True)])
+
+    occurrences = [d for d in result.displaced if d.kind == "occurrence"]
+    assert len(occurrences) >= 2
+    assert {d.recurring_task_id for d in occurrences} == {gym.id}
+    assert len({d.occurrence_date for d in occurrences}) == len(occurrences)
+
+
+def test_a_new_flexible_task_over_a_flexible_task_displaces_nothing(user, make_task, at):
+    make_task(user.user_id, hours=10, length=2)
+    result = validate(user, tasks=[new(at, 11, 13)])
+    assert not result.valid and result.displaced == []
+
+
+def test_a_fixed_item_over_a_fixed_commitment_displaces_nothing(user, make_task, at):
+    make_task(user.user_id, hours=10, fixed=True)
+    result = validate(user, tasks=[new(at, 10, 11, fixed=True)])
+    assert not result.valid and result.displaced == []
+
+
+def test_moving_the_displaced_task_makes_the_proposal_valid(user, make_task, now):
+    flexible = make_task(user.user_id, hours=(utc(tomorrow(), 19) - now).total_seconds() / 3600)
+    lab = series(title="Lab", start_time=time(19), end_time=time(21), fixed=True)
+    moved = InternalTaskUpdate(id=flexible.id, start_time=utc(tomorrow(), 9),
+                               end_time=utc(tomorrow(), 10), fixed=False)
+    assert validate(user, recurring_creates=[lab], updates=[moved]).valid

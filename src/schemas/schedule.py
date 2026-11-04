@@ -89,3 +89,7 @@ class ScheduleProposal(TaskProposal, RecurringProposal):
             **{name: getattr(tasks, name) for name in TaskProposal.model_fields},
             **{name: getattr(recurring, name) for name in RecurringProposal.model_fields},
         )
+
+    def is_empty(self) -> bool:
+        """Whether the proposal changes nothing at all."""
+        return not any(getattr(self, name) for name in type(self).model_fields)

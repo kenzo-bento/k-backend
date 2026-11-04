@@ -1,16 +1,34 @@
+import logging
+
 import data.profile as profile_data
 from data import get_db
-from error import Missing
+from error import Missing, PlanningFailed
 from schemas.characterized_request import CharacterizedRequest
 from schemas.review import ReviewResult
 from schemas.schedule import ScheduleProposal
 from workflows.characterizing_workflow import run_characterizer
 from workflows.reviewing_workflow import run_reviewer
-from workflows.scheduling_workflow import run_scheduler
+from workflows.scheduling_workflow import repair_displacements, run_scheduler
 from helper.json import to_json
 
 
+logger = logging.getLogger(__name__)
+
 MAX_ATTEMPTS = 3
+
+# How many overlaps to name when telling the user why planning failed.
+SHOWN_CONFLICTS = 3
+
+
+def _failure_message(conflicts: list[str]) -> str:
+    """Why no plan could be made, in the user's words."""
+    if conflicts:
+        shown = "; ".join(conflicts[:SHOWN_CONFLICTS])
+        more = len(conflicts) - SHOWN_CONFLICTS
+        tail = f" (and {more} more)" if more > 0 else ""
+        return (f"K. couldn't fit that into your schedule: {shown}{tail}. "
+                "Try another time, or tell K. which one should move.")
+    return "K. couldn't make a plan that fits your schedule. Try rephrasing or giving a time."
 
 
 async def generate_schedule(
@@ -31,8 +49,17 @@ async def generate_schedule(
     so a rejected proposal is reinterpreted from scratch instead of being
     patched. The user's stored profile is read once and given to the
     scheduler and the reviewer on every attempt. A proposal is returned as
-    soon as the reviewer approves it; if no attempt is approved, the most
-    recent proposal is returned anyway.
+    soon as the reviewer approves it.
+
+    When a proposal puts a fixed item over flexible ones, the validator
+    lists them as displaced, and they are moved out of the way
+    (``repair_displacements``) before the attempt is judged.
+
+    If no attempt is approved, the most recent proposal that passed
+    validation and changes something is returned. A proposal that failed
+    validation is never returned: it would double-book the user or move
+    something fixed. With no such proposal, ``PlanningFailed`` says why, in
+    the user's words.
 
     ``timezone`` is the user's zone. Every agent is told it and every
     agent call carries it in its context, so the tools plan in the user's
@@ -41,7 +68,12 @@ async def generate_schedule(
 
     tz_name = timezone or "UTC"
     feedback: list[str] = []
-    latest: ScheduleProposal | None = None
+    # The latest proposal that passed validation and changes something:
+    # the fallback if no attempt is approved.
+    fallback: ScheduleProposal | None = None
+    # The overlaps that sank the latest attempt, for the failure message.
+    conflicts: list[str] = []
+    parsed_any = False
 
     # The stored profile does not change between attempts, so it is read
     # once, on a short-lived connection that is closed before any agent runs.
@@ -89,28 +121,44 @@ async def generate_schedule(
             ]
             continue
 
-        # Keep every proposal that parsed: it is the fallback if no
-        # attempt is ever approved.
-        latest = proposal
+        parsed_any = True
 
         # 3. Independently validate before requesting review.
         # This validator must be deterministic Python, not an LLM.
-        validation = await validate_proposal(
-            user_id=user_id,
-            timezone=tz_name,
-            proposal=proposal,
-            # Lets the validator check that a change to a fixed occurrence
-            # quotes what the user actually asked.
-            user_prompt=user_prompt,
-        )
+        async def validate(candidate: ScheduleProposal):
+            return await validate_proposal(
+                user_id=user_id,
+                timezone=tz_name,
+                proposal=candidate,
+                # Lets the validator check that a change to a fixed
+                # occurrence quotes what the user actually asked.
+                user_prompt=user_prompt,
+            )
+
+        validation = await validate(proposal)
+
+        # 3a. A fixed item over flexible ones: move those out of the way,
+        #     then judge the proposal with the moves included.
+        if not validation.valid and validation.displaced:
+            repaired = await repair_displacements(
+                user_id, characterized, profile, feedback, tz_name, proposal, validation.displaced
+            )
+            if isinstance(repaired, ScheduleProposal):
+                proposal = repaired
+                validation = await validate(proposal)
 
         if not validation.valid:
+            conflicts = validation.conflicts
             feedback = [
                 *feedback,
                 f"Attempt {attempt} failed hard-constraint validation:",
                 *validation.issues,
             ]
             continue
+
+        conflicts = []
+        if not proposal.is_empty():
+            fallback = proposal
 
         if on_status:
             await on_status("reviewing")
@@ -142,12 +190,13 @@ async def generate_schedule(
             *review.recommendations,
         ]
 
-    # No attempt satisfied every check. Return the most recent proposal
-    # rather than discarding the work.
-    if latest is not None:
-        return latest
+    # No attempt was approved. Fall back to the latest proposal that is
+    # safe to write; never one that failed validation, and never an empty
+    # one the reviewer didn't approve, which would quietly do nothing.
+    if fallback is not None:
+        return fallback
 
-    raise RuntimeError(
-        f"No agent produced a usable proposal after "
-        f"{MAX_ATTEMPTS} attempts."
-    )
+    if not parsed_any:
+        logger.warning("No agent produced a usable proposal after %s attempts", MAX_ATTEMPTS)
+        raise PlanningFailed("K. couldn't work out a plan for that. Try rephrasing it.")
+    raise PlanningFailed(_failure_message(conflicts))

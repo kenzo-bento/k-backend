@@ -5,6 +5,13 @@ characterizer's ``recurring`` field picks them: ``"no"`` runs only the task
 scheduler, ``"yes"`` only the recurring scheduler, and ``"both"`` runs the
 two in parallel. Their parts are combined into one ScheduleProposal, so the
 validator, the reviewer and the writer see a single proposal either way.
+
+When the proposal puts a fixed item over flexible ones (a new fixed
+series over a flexible task, say), the validator lists them as displaced
+and ``repair_displacements`` asks the schedulers to move just those out of
+the way. Whichever scheduler made the proposal can't do it alone: the
+recurring scheduler never touches individual tasks, and neither scheduler
+sees the other's proposal.
 """
 
 import asyncio
@@ -17,6 +24,7 @@ from helper.json import to_json
 from helper.time import resolve_timezone
 from schemas.characterized_request import CharacterizedRequest
 from schemas.schedule import RecurringProposal, ScheduleProposal, TaskProposal
+from validation.schedule import Displaced
 
 logger = logging.getLogger(__name__)
 
@@ -138,3 +146,159 @@ async def run_scheduler(
         return None
 
     return ScheduleProposal.combine(tasks, recurring)
+
+
+# --- moving flexible items out of the way of fixed ones ----------------------
+
+def split_displaced(displaced: list[Displaced]) -> tuple[list[Displaced], dict[int, list[Displaced]]]:
+    """Split displaced items into ones to move individually and flexible
+    series to move as a whole.
+
+    A series displaced on two or more dates clashes week after week, so the
+    series itself moves (by recurring_task_id). One-off tasks, and a series
+    displaced on a single date, move one item at a time.
+    """
+    by_series: dict[int, list[Displaced]] = {}
+    for item in displaced:
+        if item.kind == "occurrence":
+            by_series.setdefault(item.recurring_task_id, []).append(item)
+
+    whole = {rule_id: items for rule_id, items in by_series.items()
+             if len({item.occurrence_date for item in items}) >= 2}
+    singles = [item for item in displaced
+               if item.kind == "task" or item.recurring_task_id not in whole]
+    return singles, whole
+
+
+def _local(moment: datetime, tz_name: str) -> str:
+    local = moment.astimezone(resolve_timezone(tz_name))
+    return f"{local:%a %Y-%m-%d %H:%M}"
+
+
+def _describe_single(item: Displaced, tz_name: str) -> str:
+    when = f"{_local(item.start, tz_name)} to {_local(item.end, tz_name)}"
+    if item.kind == "task":
+        return f"- task id {item.task_id} \"{item.name}\", now {when}, displaced by \"{item.blocked_by}\""
+    return (f"- occurrence of recurring_task_id {item.recurring_task_id} \"{item.name}\" on "
+            f"{item.occurrence_date.isoformat()}, now {when}, displaced by \"{item.blocked_by}\"")
+
+
+async def run_task_repair(user_id, characterized, profile_summary, feedback, tz_name,
+                          proposal: ScheduleProposal, singles: list[Displaced]):
+    """Ask the task scheduler to move only ``singles`` out of the way."""
+    items = "\n".join(_describe_single(item, tz_name) for item in singles)
+    prompt = _shared_context(characterized, profile_summary, feedback) + f"""
+    K. is adding fixed commitments that take the time of some of the user's
+    flexible items. Move exactly these flexible items out of the way:
+
+    {items}
+
+    The changes this request makes, which the task tools don't show yet
+    (their times are taken, so don't move anything into them):
+    {to_json(proposal)}
+
+    Return a TaskProposal with only:
+    - updates: one InternalTaskUpdate per task id above, with a new
+      start_time and end_time of the same duration, and fixed set to false
+    - occurrence_moves: one OccurrenceMove per occurrence above, with a short
+      reason (user_requested stays false: these series are flexible)
+    Leave tasks, deletes and occurrence_cancels empty, and don't change
+    anything that isn't listed.
+
+    Pick free slots with your tools that suit the item and the user's
+    routine: the same day when a good slot exists, otherwise a nearby day.
+
+    Do not modify the database. Return only the proposal.
+    """
+    return await _invoke(scheduler_agent, prompt, user_id, tz_name)
+
+
+async def run_recurring_repair(user_id, characterized, profile_summary, feedback, tz_name,
+                               proposal: ScheduleProposal, whole: dict[int, list[Displaced]]):
+    """Ask the recurring scheduler to move the flexible series in ``whole``."""
+    lines = []
+    for rule_id, items in whole.items():
+        first = min(items, key=lambda item: item.start)
+        lines.append(
+            f"- recurring_task_id {rule_id} \"{first.name}\", e.g. {_local(first.start, tz_name)} to "
+            f"{_local(first.end, tz_name)}, now clashes every week with \"{first.blocked_by}\""
+        )
+    items = "\n".join(lines)
+    prompt = _shared_context(characterized, profile_summary, feedback) + f"""
+    K. is adding fixed commitments that clash every week with some of the
+    user's flexible weekly series. This repair comes from K. on the user's
+    behalf: move these series as a whole even though the user didn't
+    mention them.
+
+    {items}
+
+    The changes this request makes, which the task tools don't show yet
+    (their times are taken, so don't move a series into them):
+    {to_json(proposal)}
+
+    Call get_recurring_tasks first. Return a RecurringProposal with only
+    recurring_updates: one per series above, changing only day_of_week,
+    start_time and end_time, to a weekly slot that is usually free and keeps
+    the same duration. Leave recurring_creates and recurring_deletes empty.
+
+    Do not modify the database. Return only the proposal.
+    """
+    return await _invoke(recurring_scheduler_agent, prompt, user_id, tz_name)
+
+
+async def repair_displacements(
+    user_id,
+    characterized: CharacterizedRequest,
+    profile_summary,
+    feedback,
+    tz_name,
+    proposal: ScheduleProposal,
+    displaced: list[Displaced],
+) -> ScheduleProposal | None:
+    """``proposal`` plus moves that clear ``displaced`` out of the way.
+
+    Individual items go to the task scheduler and whole series to the
+    recurring scheduler, in parallel. Only changes to the displaced items
+    are kept; anything else a repair returns is dropped. Returns None if a
+    repair that ran didn't return a valid proposal or moved nothing.
+    """
+    singles, whole = split_displaced(displaced)
+    if not singles and not whole:
+        return None
+
+    calls = []
+    if singles:
+        calls.append(run_task_repair(user_id, characterized, profile_summary, feedback,
+                                     tz_name, proposal, singles))
+    if whole:
+        calls.append(run_recurring_repair(user_id, characterized, profile_summary, feedback,
+                                          tz_name, proposal, whole))
+    results = await asyncio.gather(*calls)
+
+    task_part = results.pop(0) if singles else TaskProposal()
+    recurring_part = results.pop(0) if whole else RecurringProposal()
+
+    if not isinstance(task_part, TaskProposal):
+        logger.warning("Task repair returned no valid TaskProposal: %r", task_part)
+        return None
+    if not isinstance(recurring_part, RecurringProposal):
+        logger.warning("Recurring repair returned no valid RecurringProposal: %r", recurring_part)
+        return None
+
+    task_ids = {item.task_id for item in singles if item.kind == "task"}
+    occurrence_keys = {(item.recurring_task_id, item.occurrence_date)
+                       for item in singles if item.kind == "occurrence"}
+
+    updates = [update for update in task_part.updates if update.id in task_ids]
+    moves = [move for move in task_part.occurrence_moves
+             if (move.recurring_task_id, move.occurrence_date) in occurrence_keys]
+    series_updates = [update for update in recurring_part.recurring_updates if update.id in whole]
+
+    if not (updates or moves or series_updates):
+        return None
+
+    return proposal.model_copy(update={
+        "updates": [*proposal.updates, *updates],
+        "occurrence_moves": [*proposal.occurrence_moves, *moves],
+        "recurring_updates": [*proposal.recurring_updates, *series_updates],
+    })

@@ -8,9 +8,10 @@ from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 
+import data.task as task_data
 import service.recurring as recurring_service
 import workflows.feedback_loop as loop
-from model.task import OccurrenceCancel, OccurrenceMove, RecurringTaskCreate, TaskCreate
+from model.task import InternalTaskUpdate, OccurrenceCancel, OccurrenceMove, RecurringTaskCreate, TaskCreate
 from schemas.characterized_request import CharacterizedRequest
 from schemas.review import ReviewResult
 from schemas.schedule import ScheduleProposal
@@ -29,7 +30,7 @@ def at(day: date, hour: int) -> datetime:
 @pytest.fixture
 def agents(monkeypatch):
     """Script the scheduler's proposals; the characterizer and reviewer approve."""
-    state = {"proposals": [], "feedback": []}
+    state = {"proposals": [], "feedback": [], "repairs": [], "displaced": []}
 
     async def characterizer(**kwargs):
         return CharacterizedRequest(original_prompt=kwargs["user_prompt"], intent="schedule",
@@ -45,6 +46,14 @@ def agents(monkeypatch):
     monkeypatch.setattr(loop, "run_characterizer", characterizer)
     monkeypatch.setattr(loop, "run_scheduler", scheduler)
     monkeypatch.setattr(loop, "run_reviewer", reviewer)
+
+    # Moving displaced flexible items: scripted like the scheduler; with no
+    # script it moves nothing. Items are callables taking the proposal.
+    async def repair(user_id, characterized, profile, feedback, tz, proposal, displaced):
+        state["displaced"].append(displaced)
+        return state["repairs"].pop(0)(proposal) if state["repairs"] else None
+
+    monkeypatch.setattr(loop, "repair_displacements", repair)
     return state
 
 
@@ -231,3 +240,50 @@ def test_overlaps_with_occurrences_are_refused(client, account):
                        json={"start_time": at(tomorrow(), 18).isoformat(),
                              "end_time": at(tomorrow(), 20).isoformat()}, headers=headers)
     assert later.status_code == 200
+
+
+def test_a_fixed_series_moves_a_flexible_task_out_of_its_way(client, agents, register, conn, sse_events):
+    # The bug this guards against: the recurring scheduler can't move
+    # tasks, so a fixed series over a flexible task used to change nothing.
+    user, headers = register()
+    with conn:
+        [essay] = task_data.create(conn, [TaskCreate(
+            name="Essay", start_time=at(tomorrow(), 19), end_time=at(tomorrow(), 20),
+            priority=3, fixed=False, category="work")], user["user_id"], "UTC")
+
+    lab = RecurringTaskCreate(title="Lab", day_of_week=tomorrow().weekday(), start_time=time(19),
+                              end_time=time(21), fixed=True, start_date=tomorrow(),
+                              category="work", timezone="UTC")
+    agents["proposals"] = [ScheduleProposal(recurring_creates=[lab])]
+    agents["repairs"] = [lambda proposal: proposal.model_copy(update={"updates": [InternalTaskUpdate(
+        id=essay.id, start_time=at(tomorrow(), 9), end_time=at(tomorrow(), 10), fixed=False)]})]
+
+    events = sse_events(prompt(client, headers, "I have lab every week at 7pm"))
+
+    assert events[-1][0] == "complete", events
+    [[displaced]] = agents["displaced"]
+    assert (displaced.kind, displaced.task_id, displaced.blocked_by) == ("task", essay.id, "Lab")
+
+    items = calendar(client, headers, at(tomorrow(), 0), at(tomorrow() + timedelta(days=1), 0))
+    by_name = {i["name"]: i["start_time"][11:16] for i in items}
+    assert by_name == {"Essay": "09:00", "Lab": "19:00"}
+
+
+def test_an_unresolvable_clash_tells_the_user_instead_of_doing_nothing(client, agents, register, conn, sse_events):
+    user, headers = register()
+    with conn:
+        task_data.create(conn, [TaskCreate(
+            name="BIO 201", start_time=at(tomorrow(), 19), end_time=at(tomorrow(), 20),
+            priority=3, fixed=True, category="work")], user["user_id"], "UTC")
+
+    lab = RecurringTaskCreate(title="Lab", day_of_week=tomorrow().weekday(), start_time=time(19),
+                              end_time=time(21), fixed=True, start_date=tomorrow(),
+                              category="work", timezone="UTC")
+    agents["proposals"] = [ScheduleProposal(recurring_creates=[lab])] * loop.MAX_ATTEMPTS
+
+    name, data = sse_events(prompt(client, headers, "I have lab every week at 7pm"))[-1]
+
+    assert name == "error"
+    assert "Lab overlaps BIO 201 on " in data["message"]
+    assert [i["name"] for i in calendar(client, headers, at(tomorrow(), 0),
+                                        at(tomorrow() + timedelta(days=1), 0))] == ["BIO 201"]

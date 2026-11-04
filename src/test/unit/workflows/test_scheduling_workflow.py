@@ -131,3 +131,92 @@ def test_characterized_request_requires_a_route():
         CharacterizedRequest(original_prompt="p", intent="i", requires_clarification=False)
     with pytest.raises(ValidationError):
         characterized("sometimes")
+
+
+# --- repair_displacements: moving flexible items out of the way ---------------
+
+from model.task import OccurrenceMove, InternalRecurringTaskUpdate
+from validation.schedule import Displaced
+
+
+def displaced_task(task_id, name="Lab report"):
+    return Displaced(kind="task", task_id=task_id, name=name, blocked_by="Lab",
+                     start=START, end=START + timedelta(hours=1))
+
+
+def displaced_occurrence(rule_id, day, name="Gym"):
+    start = datetime.combine(day, time(18), tzinfo=timezone.utc)
+    return Displaced(kind="occurrence", recurring_task_id=rule_id, occurrence_date=day, name=name,
+                     blocked_by="Lab", start=start, end=start + timedelta(hours=1))
+
+
+def test_split_moves_a_series_clashing_in_several_weeks_as_a_whole():
+    task = displaced_task(1)
+    once = displaced_occurrence(7, date(2027, 1, 5))
+    weekly = [displaced_occurrence(8, date(2027, 1, 6)), displaced_occurrence(8, date(2027, 1, 13))]
+
+    singles, whole = workflow.split_displaced([task, once, *weekly])
+
+    assert singles == [task, once]
+    assert whole == {8: weekly}
+
+
+@pytest.fixture
+def repairs(monkeypatch):
+    state = {"task": TaskProposal(), "recurring": RecurringProposal(), "calls": []}
+
+    async def task_repair(user_id, characterized, profile, feedback, tz, proposal, singles):
+        state["calls"].append(("task", singles))
+        return state["task"]
+
+    async def recurring_repair(user_id, characterized, profile, feedback, tz, proposal, whole):
+        state["calls"].append(("recurring", whole))
+        return state["recurring"]
+
+    monkeypatch.setattr(workflow, "run_task_repair", task_repair)
+    monkeypatch.setattr(workflow, "run_recurring_repair", recurring_repair)
+    return state
+
+
+def repair(proposal, displaced):
+    return asyncio.run(workflow.repair_displacements(1, characterized("yes"), "profile", [], "UTC",
+                                                     proposal, displaced))
+
+
+def test_repair_adds_only_moves_of_the_displaced_items(repairs):
+    original = ScheduleProposal.combine(recurring=RECURRING)
+    moved = InternalTaskUpdate(id=42, start_time=START + timedelta(hours=3),
+                               end_time=START + timedelta(hours=4), fixed=False)
+    stray = InternalTaskUpdate(id=99, start_time=START, end_time=START + timedelta(hours=1), fixed=False)
+    repairs["task"] = TaskProposal(updates=[moved, stray], tasks=TASKS.tasks)
+
+    result = repair(original, [displaced_task(42)])
+
+    assert [call[0] for call in repairs["calls"]] == ["task"]
+    assert result.updates == [moved]
+    assert result.tasks == [] and result.recurring_creates == RECURRING.recurring_creates
+
+
+def test_repair_moves_single_occurrences_and_whole_series(repairs):
+    original = ScheduleProposal.combine(recurring=RECURRING)
+    day = date(2027, 1, 5)
+    move = OccurrenceMove(recurring_task_id=7, occurrence_date=day, reason="clash",
+                          new_start_time=START, new_end_time=START + timedelta(hours=1))
+    series_move = InternalRecurringTaskUpdate(id=8, day_of_week=3)
+    repairs["task"] = TaskProposal(occurrence_moves=[move])
+    repairs["recurring"] = RecurringProposal(recurring_updates=[series_move,
+                                                                InternalRecurringTaskUpdate(id=5, title="x")])
+
+    result = repair(original, [displaced_occurrence(7, day), displaced_occurrence(8, date(2027, 1, 6)),
+                               displaced_occurrence(8, date(2027, 1, 13))])
+
+    assert sorted(call[0] for call in repairs["calls"]) == ["recurring", "task"]
+    assert result.occurrence_moves == [move]
+    assert result.recurring_updates == [series_move]
+
+
+def test_repair_that_moves_nothing_or_fails_returns_none(repairs):
+    original = ScheduleProposal.combine(recurring=RECURRING)
+    assert repair(original, [displaced_task(42)]) is None  # empty TaskProposal
+    repairs["task"] = None
+    assert repair(original, [displaced_task(42)]) is None

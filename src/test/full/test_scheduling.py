@@ -52,6 +52,13 @@ def agents(monkeypatch):
     monkeypatch.setattr(loop, "run_characterizer", characterizer)
     monkeypatch.setattr(loop, "run_scheduler", scheduler)
     monkeypatch.setattr(loop, "run_reviewer", reviewer)
+
+    # Moving displaced flexible items is an agent call too: scripted, and
+    # by default it moves nothing.
+    async def repair(*args):
+        return None
+
+    monkeypatch.setattr(loop, "repair_displacements", repair)
     return state
 
 
@@ -138,10 +145,6 @@ def test_overlapping_proposal_is_rejected_and_retried_with_the_issue(client, reg
     assert datetime.fromisoformat(study["start_time"]) == at(10.5)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known bug: when every attempt fails validation, the feedback loop "
-    "returns the last (overlapping) proposal and it is written."
-))
 def test_overlapping_proposal_is_never_written(client, register, agents, plan):
     _, headers = register()
     agents["proposals"] = [ScheduleProposal(tasks=[new("Meeting", 9, 10, fixed=True)])]
@@ -177,7 +180,7 @@ def test_agents_giving_up_streams_an_error(client, register, agents, sse_events)
     assert response.status_code == 200
     name, data = sse_events(response)[-1]
     assert name == "error"
-    assert "No agent produced a usable proposal" in data["message"]
+    assert data["message"] == "K. couldn't work out a plan for that. Try rephrasing it."
     assert client.get("/task", headers=headers).json() == []
 
 

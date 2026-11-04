@@ -10,7 +10,8 @@ from model.task import TaskCreate
 from schemas.characterized_request import CharacterizedRequest
 from schemas.review import ReviewResult
 from schemas.schedule import ScheduleProposal
-from validation.schedule import ValidationResult
+from error import PlanningFailed
+from validation.schedule import Displaced, ValidationResult
 
 
 def proposal(name: str) -> ScheduleProposal:
@@ -181,26 +182,13 @@ def test_falls_back_to_the_latest_proposal_when_none_is_approved(agents):
     assert names(generate(script)) == ["attempt 3"]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known bug: the fallback returns the latest proposal even when it failed "
-    "hard-constraint validation, so overlapping schedules get written. "
-    "See feedback_loop.py lines 77 and 125-126."
-))
 def test_never_returns_a_proposal_that_failed_validation(agents):
     script, _ = agents
     script["validation"] = [ValidationResult(valid=False, issues=["overlap"])] * loop.MAX_ATTEMPTS
-
-    try:
-        result = generate(script)
-    except RuntimeError:
-        return  # refusing is acceptable
-    assert result.tasks == [] and result.updates == []
+    with pytest.raises(PlanningFailed):
+        generate(script)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known bug: a valid but reviewer-rejected proposal is discarded in favour "
-    "of a later one that failed validation."
-))
 def test_prefers_an_earlier_valid_proposal_over_a_later_invalid_one(agents):
     script, _ = agents
     script["reviewer"] = [REJECTED] * loop.MAX_ATTEMPTS
@@ -208,3 +196,82 @@ def test_prefers_an_earlier_valid_proposal_over_a_later_invalid_one(agents):
                             ValidationResult(valid=False, issues=["overlap"]),
                             ValidationResult(valid=False, issues=["overlap"])]
     assert names(generate(script)) == ["attempt 1"]
+
+
+def test_failure_names_the_conflicts_in_the_users_words(agents):
+    script, _ = agents
+    conflicts = ["Lab overlaps BIO 201 on Tue Nov 10", "Lab overlaps BIO 201 on Tue Nov 17",
+                 "Lab overlaps BIO 201 on Tue Nov 24", "Lab overlaps BIO 201 on Tue Dec 1"]
+    script["validation"] = [ValidationResult(valid=False, issues=["x"], conflicts=conflicts)] * loop.MAX_ATTEMPTS
+
+    with pytest.raises(PlanningFailed) as failure:
+        generate(script)
+
+    message = str(failure.value)
+    assert "Lab overlaps BIO 201 on Tue Nov 10" in message
+    assert "Tue Dec 1" not in message and "(and 1 more)" in message
+
+
+def test_an_unapproved_empty_proposal_is_not_a_silent_success(agents):
+    # A scheduler that gives up returns an empty proposal; it passes
+    # validation but must not be written as if nothing needed doing.
+    script, _ = agents
+    script["scheduler"] = [ScheduleProposal()] * loop.MAX_ATTEMPTS
+    script["reviewer"] = [REJECTED] * loop.MAX_ATTEMPTS
+    with pytest.raises(PlanningFailed):
+        generate(script)
+
+
+def test_an_approved_empty_proposal_is_returned(agents):
+    script, _ = agents
+    script["scheduler"] = [ScheduleProposal()] * loop.MAX_ATTEMPTS
+    assert generate(script).is_empty()
+
+
+DISPLACED = Displaced(kind="task", task_id=42, name="Lab report", blocked_by="Lab",
+                      start=datetime(2027, 1, 5, 14, tzinfo=timezone.utc),
+                      end=datetime(2027, 1, 5, 15, tzinfo=timezone.utc))
+
+
+def test_displaced_items_are_moved_and_the_repaired_proposal_rechecked(agents, monkeypatch):
+    script, seen = agents
+    repaired = proposal("repaired")
+    calls = []
+
+    async def repair(user_id, characterized, profile, feedback, tz, original, displaced):
+        calls.append((names(original), displaced))
+        return repaired
+
+    monkeypatch.setattr(loop, "repair_displacements", repair)
+    script["validation"] = [ValidationResult(valid=False, issues=["x"], displaced=[DISPLACED]),
+                            ValidationResult(valid=True)]
+
+    assert names(generate(script)) == ["repaired"]
+    assert calls == [(["attempt 1"], [DISPLACED])]
+    assert seen["reviewer_calls"] == 1
+
+
+def test_a_failed_repair_counts_as_a_failed_attempt(agents, monkeypatch):
+    script, seen = agents
+
+    async def repair(*args):
+        return None
+
+    monkeypatch.setattr(loop, "repair_displacements", repair)
+    script["validation"] = [ValidationResult(valid=False, issues=["task 42 in the way"], displaced=[DISPLACED]),
+                            ValidationResult(valid=True), ValidationResult(valid=True)]
+
+    assert names(generate(script)) == ["attempt 2"]
+    assert "task 42 in the way" in seen["scheduler_feedback"][1]
+
+
+def test_no_repair_without_displaced_items(agents, monkeypatch):
+    script, _ = agents
+
+    async def repair(*args):
+        raise AssertionError("repair should not run")
+
+    monkeypatch.setattr(loop, "repair_displacements", repair)
+    script["validation"] = [ValidationResult(valid=False, issues=["fixed overlaps fixed"]),
+                            ValidationResult(valid=True), ValidationResult(valid=True)]
+    assert names(generate(script)) == ["attempt 2"]
