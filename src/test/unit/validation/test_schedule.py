@@ -499,3 +499,41 @@ def test_moving_the_displaced_task_makes_the_proposal_valid(user, make_task, now
     moved = InternalTaskUpdate(id=flexible.id, start_time=utc(tomorrow(), 9),
                                end_time=utc(tomorrow(), 10), fixed=False)
     assert validate(user, recurring_creates=[lab], updates=[moved]).valid
+
+
+# --- nothing new in the past ---------------------------------------------------
+
+def test_a_new_task_in_the_past_is_rejected(user, at):
+    result = validate(user, tasks=[new(at, -3, -2, name="Study")])
+    assert not result.valid
+    [issue] = result.issues
+    assert issue.startswith("new task[0] (Study) starts in the past (")
+    assert result.conflicts == ["Study would be in the past"]
+
+
+def test_a_new_task_starting_just_now_is_allowed(user, now):
+    # The agents take a while; a proposal for "now" is a few minutes old.
+    started = TaskCreate(name="Now", start_time=now - timedelta(minutes=2), end_time=now + timedelta(hours=1),
+                         priority=3, fixed=False, category="work")
+    assert validate(user, tasks=[started]).valid
+
+
+def test_moving_a_task_into_the_past_is_rejected(user, make_task, at):
+    task = make_task(user.user_id, name="Essay", hours=5)
+    result = validate(user, updates=[move(task.id, at, -4, -3)])
+    assert not result.valid
+    assert result.issues[0].startswith(f"task {task.id} would start in the past (")
+    assert result.conflicts == ["Essay would be moved into the past"]
+
+
+def test_a_past_task_can_still_be_updated_without_moving_it(user, make_task):
+    done = make_task(user.user_id, name="Yesterday", hours=-24)
+    # Agents often resend the times unchanged alongside the real change.
+    update = InternalTaskUpdate(id=done.id, start_time=done.start_time, end_time=done.end_time,
+                                completed=True, fixed=False)
+    assert validate(user, updates=[update]).valid
+
+
+def test_moving_a_missed_task_from_the_past_to_the_future_is_allowed(user, make_task, at):
+    missed = make_task(user.user_id, name="Missed", hours=-5)
+    assert validate(user, updates=[move(missed.id, at, 30, 31)]).valid

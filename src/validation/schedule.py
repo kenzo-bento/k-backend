@@ -3,8 +3,9 @@
 The scheduling agents propose; this module decides -- with no model call
 and no randomness -- whether a proposal is allowed to continue. A proposal
 that double-books the user, moves a task the user pinned to a fixed time,
-or moves or cancels an occurrence of a fixed series without the user
-asking, is rejected and fed back to the agents instead of being written.
+moves or cancels an occurrence of a fixed series without the user asking,
+or creates a task or moves one into the past, is rejected and fed back to
+the agents instead of being written.
 
 It builds the user's schedule as it will be after the proposal -- stored
 tasks, plus recurring occurrences expanded from their rules and exceptions
@@ -41,6 +42,11 @@ from service.recurring import TIMING_FIELDS, expand_rules, is_occurrence_date, o
 # How far ahead new and re-timed series are checked, at least.
 SERIES_WINDOW = timedelta(weeks=8)
 
+# New and moved tasks may not start before now. The agents take a while to
+# answer, so "now" in a proposal can be a few minutes old by the time it is
+# checked; a task starting within this much of now still counts as now.
+PAST_GRACE = timedelta(minutes=5)
+
 
 class Displaced(BaseModel):
     """A flexible item a fixed item in the proposal now overlaps.
@@ -66,8 +72,8 @@ class Displaced(BaseModel):
 class ValidationResult(BaseModel):
     """Outcome of validating one proposal.
 
-    ``issues`` are for the agents. ``conflicts`` say the same overlaps in
-    the user's words ("Lab overlaps BIO 201 on Tue Nov 10"), for when K.
+    ``issues`` are for the agents. ``conflicts`` say the same overlaps (and
+    tasks placed in the past) in the user's words ("Lab overlaps BIO 201 on Tue Nov 10"), for when K.
     has to tell the user it couldn't make a plan. ``displaced`` lists the
     flexible items fixed ones push out of the way.
     """
@@ -130,8 +136,9 @@ async def validate_proposal(
     """Check ``proposal`` against the user's hard constraints.
 
     ``valid`` is True only when nothing overlaps, no fixed task is moved,
-    and no fixed occurrence is moved or cancelled unless the user asked
-    for it (quoted from ``user_prompt``). Every problem is named in
+    no fixed occurrence is moved or cancelled unless the user asked for it
+    (quoted from ``user_prompt``), and no new or moved task starts in the
+    past (``PAST_GRACE`` allowed). Every problem is named in
     ``issues`` so the agents can fix it on the next attempt. This reads the
     database but never writes.
 
@@ -140,7 +147,10 @@ async def validate_proposal(
     """
     tz = resolve_timezone(timezone)
     issues: list[str] = []
+    # The same problems in the user's words (see ValidationResult.conflicts).
+    conflicts: list[str] = []
     now = datetime.now(dt_timezone.utc)
+    earliest = now - PAST_GRACE
 
     updated_ids = {update.id for update in proposal.updates}
     deleted_ids = {delete.task_id for delete in proposal.deletes}
@@ -234,6 +244,16 @@ async def validate_proposal(
             issues.append(
                 f"task {update.id} is fixed and must keep the time the user asked for"
             )
+
+        # A task may not be moved into the past. An update that leaves the
+        # times as they were (marking a past task done, say) is fine: agents
+        # often send every field.
+        if (slot.start, slot.end) != old_times and slot.start < earliest:
+            issues.append(
+                f"task {update.id} would start in the past ({_local(slot.start, tz)}); "
+                "move it to a time from now on"
+            )
+            conflicts.append(f"{slot.name or f'task {update.id}'} would be moved into the past")
 
     # --- recurring occurrences, after series changes ------------------------
 
@@ -336,6 +356,12 @@ async def validate_proposal(
             fixed=task.fixed,
             name=task.name,
         )
+        if slot.start < earliest:
+            issues.append(
+                f"{slot.label} starts in the past ({_local(slot.start, tz)}); "
+                "schedule it from now on"
+            )
+            conflicts.append(f"{task.name} would be in the past")
         placed.append((slot, slot.label))
 
     for task_id in moved_tasks:
@@ -362,7 +388,6 @@ async def validate_proposal(
     blocking = [slot for slot in [*existing.values(), *occurrences.values()] if not slot.completed]
     blocking += [slot for slot, _ in placed if id(slot) not in {id(b) for b in blocking}]
 
-    conflicts: list[str] = []
     displaced: dict[tuple, Displaced] = {}
 
     for index, (slot, subject) in enumerate(placed):
@@ -423,6 +448,11 @@ def _overlap_message(slot: Slot, subject: str, other: Slot, movable: bool = Fals
         target = f"task {other.task_id}" if other.task_id is not None else "that occurrence"
         message += f"; it is flexible, so move {target} out of the way instead"
     return message
+
+
+def _local(moment: datetime, tz) -> str:
+    """A UTC instant as the user's wall clock: ``2026-11-03 09:00``."""
+    return f"{moment.astimezone(tz):%Y-%m-%d %H:%M}"
 
 
 def _conflict_text(slot: Slot, other: Slot, tz) -> str:
