@@ -270,3 +270,42 @@ def test_agent_updates_ignore_nulls_but_can_clear_the_end_date():
 
     moved = InternalRecurringTaskUpdate(id=1, day_of_week=2).to_update()
     assert moved.model_dump(exclude_unset=True) == {"day_of_week": 2}
+
+
+# --- lasting rules go to the routine notes ---------------------------------------
+
+def make_profile(conn, user, routine=None):
+    from datetime import time
+    import data.profile as profile_data
+    from model.profile import ProfileCreate
+    with conn:
+        profile_data.create(ProfileCreate(wake_time=time(7), sleep_time=time(23), focus_time="mornings",
+                                          focus_length=45, routine=routine), conn, user.user_id)
+
+
+def routine(conn, user):
+    import data.profile as profile_data
+    return profile_data.get(conn, user.user_id).routine
+
+
+def test_rules_to_remember_are_added_to_the_routine(conn, user, propose):
+    make_profile(conn, user, routine="Gym at 6pm.")
+    propose(ScheduleProposal(remember=["No workouts on Wednesdays.", "Gym at 6pm."]))
+
+    result = run(conn, user)
+
+    assert result.remembered == ["No workouts on Wednesdays."]
+    assert routine(conn, user) == "Gym at 6pm.\nNo workouts on Wednesdays."
+
+
+def test_a_rule_that_does_not_fit_is_skipped(conn, user, propose):
+    from model.profile import ROUTINE_MAX
+    make_profile(conn, user, routine="x" * (ROUTINE_MAX - 5))
+    propose(ScheduleProposal(remember=["No workouts on Wednesdays."]))
+    assert run(conn, user).remembered == []
+    assert len(routine(conn, user)) == ROUTINE_MAX - 5
+
+
+def test_remembering_without_a_profile_does_nothing(conn, user, propose):
+    propose(ScheduleProposal(remember=["No workouts on Wednesdays."]))
+    assert run(conn, user).remembered == []

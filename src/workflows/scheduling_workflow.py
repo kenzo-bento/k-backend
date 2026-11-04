@@ -28,9 +28,9 @@ from agents.scheduler import scheduler_agent, scheduler_agent_fast
 from helper.json import to_json
 from helper.time import describe_now, resolve_timezone
 from schemas.characterized_request import CharacterizedRequest
-from schemas.schedule import RecurringProposal, ScheduleProposal, TaskProposal
+from schemas.schedule import RecurringProposal, ScheduleProposal, TaskProposal, changes_nothing
 from validation.schedule import Displaced
-from workflows.schedule_digest import upcoming
+from workflows.schedule_digest import inventory, upcoming
 
 # Days of schedule every scheduler prompt includes; tools cover the rest.
 DIGEST_DAYS = 7
@@ -114,6 +114,16 @@ async def run_task_scheduler(user_id, characterized, profile_summary, feedback, 
     create tasks for series this request sets up, and do not schedule other
     work at the times it gives for them.
 
+    If part of the request refers to something that is not an individual
+    task or occurrence (a whole weekly series, say), don't guess: put it in
+    unmatched_task_refs, in the user's words with why, and the application
+    passes it to the recurring scheduler.
+
+    A target with choose_existing ("put something there", "fit a task in")
+    means one of the user's existing flexible tasks, not a new one: pick the
+    best fit for that time (priority, deadline, length, not completed) and
+    move it with an update. Never create a placeholder task for it.
+
     Use your tools only for what the request doesn't already give you. The
     application validates your proposal after you return it.
 
@@ -144,9 +154,67 @@ async def run_recurring_scheduler(user_id, characterized, profile_summary, feedb
     Individual tasks, including single occurrences of a series, are handled
     by a separate task scheduler: do not propose them.
 
+    If part of the request refers to something that is not a weekly series
+    (one-off tasks that happen to fall on the same weekday, say), don't
+    guess: put it in unmatched_series_refs, in the user's words with why,
+    and the application passes it to the task scheduler.
+
     Do not modify the database. Return only the proposal.
     """
     return await _invoke(_agents(attempt)[1], prompt, user_id, tz_name)
+
+
+# --- which scheduler handles what -----------------------------------------------
+
+TASK_KINDS = {"task", "occurrence", "new_task"}
+SERIES_KINDS = {"series", "new_series"}
+
+
+def asks_for_changes(characterized: CharacterizedRequest) -> bool:
+    """Whether the request names anything to create or change."""
+    return bool(characterized.targets or characterized.new_tasks or characterized.task_updates)
+
+
+def decide_route(characterized: CharacterizedRequest, known: dict[str, set[int]]) -> tuple[bool, bool]:
+    """(run the task scheduler, run the recurring scheduler).
+
+    Decided from the request's targets, checked against the ids the user
+    actually has (``known``, from schedule_digest.inventory), rather than
+    from how the request sounds: "no workouts on Wednesday" about one-off
+    tasks goes to the task scheduler even though it sounds weekly. A target
+    whose id is missing or not the user's could be either kind, so both
+    run. With no targets, the characterizer's ``recurring`` guess decides.
+    """
+    if not characterized.targets:
+        route = characterized.recurring
+        return route in ("no", "both"), route in ("yes", "both")
+
+    tasks = recurring = False
+    for target in characterized.targets:
+        if target.kind in ("new_task", "new_series"):
+            tasks |= target.kind == "new_task"
+            recurring |= target.kind == "new_series"
+            continue
+        if target.kind == "task" and target.id is None and target.choose_existing:
+            # "Put something there": the task scheduler picks which task.
+            tasks = True
+            continue
+        listed = known["series"] if target.kind in ("series", "occurrence") else known["task"]
+        if target.id is None or target.id not in listed:
+            # Unresolved: let both look.
+            tasks = recurring = True
+        elif target.kind == "series":
+            recurring = True
+        else:
+            tasks = True
+    return tasks, recurring
+
+
+def _rerouted(feedback, refs: list[str], other: str) -> list[str]:
+    """Feedback for the scheduler a request is handed to."""
+    note = (f"The {other} scheduler could not match these parts of the request "
+            f"and passed them to you: " + "; ".join(refs or ["(it found nothing to change)"]))
+    return [*feedback, note]
 
 
 def _part(proposal: ScheduleProposal | None, model):
@@ -168,8 +236,12 @@ async def run_scheduler(
     attempt: int = 1,
     previous: ScheduleProposal | None = None,
 ) -> ScheduleProposal | None:
-    """Run the scheduler(s) ``characterized.recurring`` calls for and
-    combine their parts.
+    """Run the scheduler(s) the request's targets call for
+    (``decide_route``) and combine their parts.
+
+    If only one ran and it changed nothing although the request asks for
+    changes, or it reported references it couldn't match, the other
+    scheduler gets them before the attempt is judged.
 
     ``attempt`` picks the model (Sonnet first, Opus on retries).
     ``previous`` is the last attempt's proposal: each scheduler revises its
@@ -178,9 +250,8 @@ async def run_scheduler(
     Returns None if any scheduler that ran didn't return a valid proposal,
     so the feedback loop retries the attempt.
     """
-    route = characterized.recurring
-    runs_tasks = route in ("no", "both")
-    runs_recurring = route in ("yes", "both")
+    _, known = inventory(user_id, tz_name)
+    runs_tasks, runs_recurring = decide_route(characterized, known)
 
     digest = upcoming(user_id, tz_name, DIGEST_DAYS)
     shared = dict(attempt=attempt, digest=digest)
@@ -205,6 +276,33 @@ async def run_scheduler(
     if runs_recurring and not isinstance(recurring, RecurringProposal):
         logger.warning("Recurring scheduler returned no valid RecurringProposal: %r", recurring)
         return None
+
+    # A request sent to the wrong scheduler: hand it to the other one.
+    wants = asks_for_changes(characterized)
+    if runs_recurring and not runs_tasks and (
+        recurring.unmatched_series_refs or (wants and changes_nothing(recurring))
+    ):
+        logger.info("Re-routing to the task scheduler: %s", recurring.unmatched_series_refs)
+        tasks = await run_task_scheduler(
+            user_id, characterized, profile_summary,
+            _rerouted(feedback, recurring.unmatched_series_refs, "recurring"), tz_name,
+            previous=_part(previous, TaskProposal), **shared,
+        )
+        if not isinstance(tasks, TaskProposal):
+            logger.warning("Re-routed task scheduler returned no valid TaskProposal: %r", tasks)
+            return None
+    elif runs_tasks and not runs_recurring and (
+        tasks.unmatched_task_refs or (wants and changes_nothing(tasks))
+    ):
+        logger.info("Re-routing to the recurring scheduler: %s", tasks.unmatched_task_refs)
+        recurring = await run_recurring_scheduler(
+            user_id, characterized, profile_summary,
+            _rerouted(feedback, tasks.unmatched_task_refs, "task"), tz_name,
+            previous=_part(previous, RecurringProposal), **shared,
+        )
+        if not isinstance(recurring, RecurringProposal):
+            logger.warning("Re-routed recurring scheduler returned no valid RecurringProposal: %r", recurring)
+            return None
 
     return ScheduleProposal.combine(tasks, recurring)
 

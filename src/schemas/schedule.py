@@ -40,6 +40,15 @@ class TaskProposal(BaseModel):
             "rule for fixed series as occurrence_moves."
         ),
     )
+    unmatched_task_refs: list[str] = Field(
+        default_factory = list,
+        description = (
+            "Parts of the request you could not match to an individual task or "
+            "occurrence, in the user's words, with why (e.g. 'workout on "
+            "Wednesday: no such task; it may be a weekly series'). The "
+            "application hands these to the recurring scheduler."
+        ),
+    )
 
 
 class RecurringProposal(BaseModel):
@@ -66,11 +75,40 @@ class RecurringProposal(BaseModel):
             "occurrences are kept."
         ),
     )
+    unmatched_series_refs: list[str] = Field(
+        default_factory = list,
+        description = (
+            "Parts of the request you could not match to a weekly series, in "
+            "the user's words, with why (e.g. 'workout on Wednesday: no workout "
+            "series; the workouts are one-off tasks'). The application hands "
+            "these to the task scheduler."
+        ),
+    )
+
+
+# The fields of a proposal that change the schedule; the rest are notes.
+TASK_CHANGES = ("tasks", "updates", "deletes", "occurrence_moves", "occurrence_cancels")
+SERIES_CHANGES = ("recurring_creates", "recurring_updates", "recurring_deletes")
+
+
+def changes_nothing(part: BaseModel) -> bool:
+    """Whether a TaskProposal, RecurringProposal or ScheduleProposal makes
+    no schedule change (unmatched notes don't count)."""
+    return not any(getattr(part, name, None) for name in (*TASK_CHANGES, *SERIES_CHANGES))
 
 
 class ScheduleProposal(TaskProposal, RecurringProposal):
     """The whole proposal the validator, the reviewer and the writer see:
-    the task scheduler's part and the recurring scheduler's part together."""
+    the task scheduler's part and the recurring scheduler's part together.
+
+    ``remember`` carries the request's lasting rules (from the
+    characterizer) to the writer, which adds them to the routine notes.
+    """
+
+    remember: list[str] = Field(
+        default_factory = list,
+        description = "Lasting rules to add to the user's routine notes.",
+    )
 
     @classmethod
     def combine(
@@ -90,6 +128,12 @@ class ScheduleProposal(TaskProposal, RecurringProposal):
             **{name: getattr(recurring, name) for name in RecurringProposal.model_fields},
         )
 
+    def changes_nothing(self) -> bool:
+        """Whether the proposal makes no schedule change (it may still have
+        rules to remember)."""
+        return changes_nothing(self)
+
     def is_empty(self) -> bool:
-        """Whether the proposal changes nothing at all."""
-        return not any(getattr(self, name) for name in type(self).model_fields)
+        """Whether the proposal changes nothing at all: no schedule change
+        and nothing to remember. Unmatched notes don't count."""
+        return changes_nothing(self) and not self.remember

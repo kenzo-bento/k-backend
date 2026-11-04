@@ -75,3 +75,61 @@ def upcoming(user_id: int, tz_name: str, days: int = 7) -> str:
         return render(conn, user_id, tz, [today + timedelta(days=i) for i in range(days)])
     finally:
         conn.close()
+
+
+# --- what the user has, for matching references ("my workout") to items -------
+
+INVENTORY_DAYS = 14
+INVENTORY_MAX_TASKS = 80
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def inventory(user_id: int, tz_name: str) -> tuple[str, dict[str, set[int]]]:
+    """The user's weekly series and their one-off tasks from today through
+    the next two weeks, as prompt lines, plus the ids listed, by kind
+    (``{"task": {...}, "series": {...}}``).
+
+    Lets the characterizer tell a one-off task from a weekly series before
+    a scheduler is chosen.
+    """
+    import data.recurring as recurring_data
+
+    tz = resolve_timezone(tz_name)
+    today = datetime.now(tz).date()
+    start = datetime.combine(today, time(), tzinfo=tz).astimezone(timezone.utc)
+    end = start + timedelta(days=INVENTORY_DAYS)
+
+    conn = get_db()
+    try:
+        rules = recurring_data.get_active(conn, user_id, today)
+        items = [item for item in get_items(conn, user_id, start, end) if item.kind == "task"]
+    finally:
+        conn.close()
+
+    lines = ["Weekly series:"]
+    for rule in sorted(rules, key=lambda r: (r.day_of_week, r.start_time)):
+        lines.append(
+            f"  series {rule.id} \"{rule.title}\" every {WEEKDAYS[rule.day_of_week]} "
+            f"{rule.start_time:%H:%M}-{rule.end_time:%H:%M} "
+            f"({'fixed' if rule.fixed else 'flexible'}, {rule.category})"
+        )
+    if not rules:
+        lines.append("  (none)")
+
+    lines.append(f"One-off tasks, today through the next {INVENTORY_DAYS} days:")
+    shown = sorted(items, key=lambda item: item.start_time)[:INVENTORY_MAX_TASKS]
+    for item in shown:
+        local = item.start_time.astimezone(tz)
+        end_local = item.end_time.astimezone(tz)
+        facts = ["fixed" if item.fixed else "flexible", item.category]
+        if item.completed:
+            facts.append("completed")
+        lines.append(f"  task {item.id} \"{item.name}\" {local:%a %Y-%m-%d %H:%M}-{end_local:%H:%M} "
+                     f"({', '.join(facts)})")
+    if not shown:
+        lines.append("  (none)")
+    if len(items) > len(shown):
+        lines.append(f"  (and {len(items) - len(shown)} more)")
+
+    known = {"task": {item.id for item in items}, "series": {rule.id for rule in rules}}
+    return "\n".join(lines), known

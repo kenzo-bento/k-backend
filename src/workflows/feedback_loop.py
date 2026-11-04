@@ -8,7 +8,7 @@ from schemas.review import ReviewResult
 from schemas.schedule import ScheduleProposal
 from workflows.characterizing_workflow import run_characterizer
 from workflows.reviewing_workflow import run_reviewer
-from workflows.scheduling_workflow import repair_displacements, run_scheduler
+from workflows.scheduling_workflow import asks_for_changes, repair_displacements, run_scheduler
 from helper.json import to_json
 
 
@@ -74,6 +74,8 @@ async def generate_schedule(
     # The overlaps that sank the latest attempt, for the failure message.
     conflicts: list[str] = []
     parsed_any = False
+    # What the request referred to, when the latest attempt changed nothing.
+    unchanged: list[str] = []
     # The last proposal an attempt produced: a retry revises it.
     previous: ScheduleProposal | None = None
     # Verdicts by proposal: an attempt that comes back with exactly the
@@ -128,7 +130,31 @@ async def generate_schedule(
             continue
 
         parsed_any = True
+        # The request's lasting rules go to the writer with the proposal.
+        if characterized.remember:
+            proposal = proposal.model_copy(update={"remember": list(characterized.remember)})
         previous = proposal
+
+        # 2a. A request that names things to change, answered with no
+        #     change at all, was misread or misrouted: say so and retry
+        #     rather than let "nothing needed to change" through.
+        if asks_for_changes(characterized) and proposal.changes_nothing():
+            named = [f'{t.kind} {t.id if t.id is not None else "(unmatched)"}: "{t.quote}"'
+                     for t in characterized.targets]
+            unmatched = [*proposal.unmatched_task_refs, *proposal.unmatched_series_refs]
+            feedback = [
+                *feedback,
+                f"Attempt {attempt} changed nothing, but the request asks for changes:",
+                *(named or [f"{len(characterized.new_tasks)} new task(s), "
+                            f"{len(characterized.task_updates)} update(s)"]),
+                *(["Schedulers could not match: " + "; ".join(unmatched)] if unmatched else []),
+                "Match each part of the request to the right item in the user's schedule and change it.",
+            ]
+            conflicts = []
+            unchanged = [t.quote for t in characterized.targets] or [user_prompt]
+            continue
+
+        unchanged = []
 
         # 3. Independently validate before requesting review.
         # This validator must be deterministic Python, not an LLM.
@@ -214,4 +240,10 @@ async def generate_schedule(
     if not parsed_any:
         logger.warning("No agent produced a usable proposal after %s attempts", MAX_ATTEMPTS)
         raise PlanningFailed("K. couldn't work out a plan for that. Try rephrasing it.")
+    if unchanged:
+        quoted = "; ".join(f"“{quote}”" for quote in unchanged[:SHOWN_CONFLICTS])
+        raise PlanningFailed(
+            f"K. couldn't find what to change for {quoted}. "
+            "Try naming the task and the day, like “move Wednesday's gym session”."
+        )
     raise PlanningFailed(_failure_message(conflicts))

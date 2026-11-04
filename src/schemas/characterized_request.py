@@ -1,3 +1,4 @@
+from datetime import date
 
 from typing import Literal
 
@@ -41,6 +42,45 @@ class RequestAmbiguity(BaseModel):
     )
 
 
+class RequestTarget(BaseModel):
+    """One thing the request acts on, matched against the user's schedule.
+
+    The application picks the scheduler from these (see
+    workflows.scheduling_workflow.decide_route), so a reference to a one-off
+    task can't end up with the recurring scheduler or the other way round.
+    """
+
+    kind: Literal["task", "occurrence", "series", "new_task", "new_series"] = Field(
+        description=(
+            "'task': an existing one-off task (give its id). 'occurrence': one "
+            "date of an existing weekly series (give recurring_task_id as id, "
+            "and occurrence_date). 'series': a whole existing weekly series "
+            "(give its id). 'new_task': a one-off task to create. "
+            "'new_series': a weekly series to create."
+        )
+    )
+    id: int | None = Field(
+        default=None,
+        description=(
+            "The task id, or the recurring task id for 'occurrence' and "
+            "'series', exactly as listed in the user's schedule. None when "
+            "nothing listed matches or several things could."
+        ),
+    )
+    occurrence_date: date | None = Field(
+        default=None, description="For 'occurrence': the date of that occurrence."
+    )
+    choose_existing: bool = Field(
+        default=False,
+        description=(
+            "For 'task' with no id: the user means one of their existing "
+            "flexible tasks without naming it ('put something there', 'fit a "
+            "task in'). The task scheduler picks the best fit and moves it."
+        ),
+    )
+    quote: str = Field(description="The words of the request that refer to it.")
+
+
 class CharacterizedRequest(BaseModel):
     original_prompt: str = Field(
         description="The exact user input string."
@@ -58,8 +98,28 @@ class CharacterizedRequest(BaseModel):
             "Which scheduler handles the request. 'yes': only recurring series "
             "(creating, changing or ending a weekly recurring task). 'no': only "
             "individual tasks, including one occurrence of a recurring task. "
-            "'both': the request needs both kinds of change."
+            "'both': the request needs both kinds of change. Only used when "
+            "targets is empty; targets decide otherwise."
         )
+    )
+
+    targets: list[RequestTarget] = Field(
+        default_factory=list,
+        description=(
+            "Everything the request acts on, matched against the user's "
+            "schedule: existing tasks, occurrences and series by id, and new "
+            "tasks or series to create."
+        ),
+    )
+
+    remember: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Lasting rules the user states for all future plans, such as "
+            "'No workouts on Wednesdays', in their words. They are saved to the "
+            "user's routine notes. Not one-off wishes for this plan; those go "
+            "in preferences."
+        ),
     )
 
     new_tasks: list[CharacterizedDraft] = Field(

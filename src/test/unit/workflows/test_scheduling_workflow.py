@@ -33,7 +33,7 @@ def agents(monkeypatch):
     def stub(name):
         async def run(user_id, characterized, profile, feedback, tz, **kwargs):
             state["calls"].append(name)
-            state["kwargs"][name] = kwargs
+            state["kwargs"][name] = {**kwargs, "feedback": list(feedback)}
             return state["results"][name]
         return run
 
@@ -263,3 +263,94 @@ def test_scheduler_prompts_say_what_time_it_is_and_forbid_the_past():
     context = workflow._shared_context(characterized("no"), "profile", [], tz_name="America/New_York")
     assert "Now: " in context and "America/New_York" in context
     assert "Nothing may be scheduled before this" in context
+
+
+# --- routing from targets, and re-routing a miss ---------------------------------
+
+from schemas.characterized_request import RequestTarget
+
+
+def with_targets(*targets, recurring="yes"):
+    return CharacterizedRequest(original_prompt="p", intent="i", recurring=recurring,
+                                requires_clarification=False, targets=list(targets))
+
+
+KNOWN = {"task": {41}, "series": {7}}
+
+
+def test_a_weekly_sounding_request_about_one_off_tasks_goes_to_the_task_scheduler():
+    # "I don't want to work out on Wednesday": the characterizer's guess says
+    # recurring, but the target is one-off task 41.
+    request = with_targets(RequestTarget(kind="task", id=41, quote="work out on Wednesday"))
+    assert workflow.decide_route(request, KNOWN) == (True, False)
+
+
+def test_route_follows_each_kind_of_target():
+    series = RequestTarget(kind="series", id=7, quote="gym on Wednesdays")
+    occurrence = RequestTarget(kind="occurrence", id=7, occurrence_date=date(2027, 1, 6), quote="this Wednesday")
+    assert workflow.decide_route(with_targets(series, recurring="no"), KNOWN) == (False, True)
+    assert workflow.decide_route(with_targets(occurrence), KNOWN) == (True, False)
+    assert workflow.decide_route(with_targets(RequestTarget(kind="new_series", quote="choir weekly")), KNOWN) == (False, True)
+    assert workflow.decide_route(with_targets(RequestTarget(kind="new_task", quote="essay"), series), KNOWN) == (True, True)
+
+
+def test_an_unmatched_or_unknown_target_lets_both_look():
+    assert workflow.decide_route(with_targets(RequestTarget(kind="task", quote="my workout")), KNOWN) == (True, True)
+    assert workflow.decide_route(with_targets(RequestTarget(kind="series", id=999, quote="x")), KNOWN) == (True, True)
+
+
+def test_no_targets_falls_back_to_the_recurring_guess():
+    assert workflow.decide_route(with_targets(recurring="both"), KNOWN) == (True, True)
+
+
+@pytest.fixture
+def routed(agents, monkeypatch):
+    monkeypatch.setattr(workflow, "inventory", lambda user_id, tz: ("", KNOWN))
+    monkeypatch.setattr(workflow, "upcoming", lambda *args: "")
+    return agents
+
+
+def test_a_recurring_miss_is_handed_to_the_task_scheduler(routed):
+    routed["results"]["recurring"] = RecurringProposal(
+        unmatched_series_refs=["work out on Wednesday: no workout series; workouts are one-off tasks"])
+    request = with_targets(RequestTarget(kind="series", id=7, quote="work out on Wednesday"))
+
+    proposal = run_with(request)
+
+    assert routed["calls"] == ["recurring", "tasks"]
+    assert any("no workout series" in line for line in routed["kwargs"]["tasks"]["feedback"])
+    assert proposal.tasks == TASKS.tasks
+
+
+def test_a_task_scheduler_that_changes_nothing_hands_over_to_the_recurring_one(routed):
+    routed["results"]["tasks"] = TaskProposal()
+    request = with_targets(RequestTarget(kind="task", id=41, quote="gym"), recurring="no")
+    proposal = run_with(request)
+    assert routed["calls"] == ["tasks", "recurring"]
+    assert proposal.recurring_creates == RECURRING.recurring_creates
+
+
+def test_no_hand_over_when_the_scheduler_did_its_part(routed):
+    run_with(with_targets(RequestTarget(kind="task", id=41, quote="gym"), recurring="no"))
+    assert routed["calls"] == ["tasks"]
+
+
+def run_with(request):
+    return asyncio.run(workflow.run_scheduler(1, request, "profile", [], "UTC"))
+
+
+def test_put_something_there_goes_to_the_task_scheduler_only():
+    request = with_targets(RequestTarget(kind="task", id=None, choose_existing=True, quote="put something there"))
+    assert workflow.decide_route(request, KNOWN) == (True, False)
+
+
+def test_the_task_prompt_says_to_move_an_existing_task_for_choose_existing(monkeypatch):
+    seen = {}
+
+    async def invoke(agent, prompt, user_id, tz):
+        seen["prompt"] = prompt
+        return TaskProposal()
+
+    monkeypatch.setattr(workflow, "_invoke", invoke)
+    asyncio.run(workflow.run_task_scheduler(1, characterized("no"), "profile", [], "UTC"))
+    assert "choose_existing" in seen["prompt"] and "Never create a placeholder task" in seen["prompt"]

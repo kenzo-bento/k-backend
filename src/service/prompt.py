@@ -21,9 +21,46 @@ class PromptResult:
     ``items``: tasks created or updated, and occurrences moved, as calendar
     items. ``series``: recurring tasks created or changed (the rule in
     effect from today). Deletions and cancellations aren't listed.
+    ``remembered``: lasting rules added to the user's routine notes.
     """
     items: list[CalendarItem] = field(default_factory=list)
     series: list[RecurringTask] = field(default_factory=list)
+    remembered: list[str] = field(default_factory=list)
+
+
+def _remember(conn: Connection, user_id: int, rules: list[str]) -> list[str]:
+    """Append ``rules`` to the user's routine notes (inside the caller's
+    transaction), skipping ones already there and any that no longer fit.
+    Returns the rules added."""
+    import data.profile as profile_data
+    from error import Missing
+    from model.profile import ROUTINE_MAX, ProfileUpdate
+
+    if not rules:
+        return []
+    try:
+        profile = profile_data.get(conn, user_id)
+    except Missing:
+        return []
+
+    routine = (profile.routine or "").rstrip()
+    present = routine.lower()
+    added = []
+    for rule in rules:
+        rule = " ".join(rule.split())
+        if not rule or rule.lower() in present:
+            continue
+        candidate = f"{routine}\n{rule}" if routine else rule
+        if len(candidate) > ROUTINE_MAX:
+            logger.warning("Routine notes full; not remembering %r for user %s", rule, user_id)
+            continue
+        routine = candidate
+        present = routine.lower()
+        added.append(rule)
+
+    if added:
+        profile_data.modify(conn, ProfileUpdate(routine=routine), user_id)
+    return added
 
 
 async def create(
@@ -87,6 +124,7 @@ async def create(
         for update in proposal.recurring_updates:
             series_changes.append(recurring.apply_modify(conn, update.id, update.to_update(), user_id))
         new_series = recurring.create(conn, user_id, proposal.recurring_creates)
+        remembered = _remember(conn, user_id, proposal.remember)
 
         moved = [
             item for rule_id, day in touched_occurrences
@@ -106,6 +144,7 @@ async def create(
         integration.push_series(conn, user_id, rule.id)
 
     return PromptResult(
+        remembered=remembered,
         items=[*map(CalendarItem.from_task, [*created, *updated]),
                *map(CalendarItem.from_occurrence, moved)],
         series=[*new_series, *(change.rule for change in series_changes if change.rule is not None)],

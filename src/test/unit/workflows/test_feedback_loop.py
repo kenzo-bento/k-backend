@@ -298,3 +298,41 @@ def test_attempts_are_numbered_and_a_retry_revises_the_previous_proposal(agents)
     assert (first["attempt"], first["previous"]) == (1, None)
     assert second["attempt"] == 2
     assert [t.name for t in second["previous"].tasks] == ["attempt 1"]
+
+
+# --- a request that names changes but gets none ---------------------------------
+
+from schemas.characterized_request import RequestTarget
+
+TARGETED = CharacterizedRequest(original_prompt="p", intent="cancel", recurring="yes", requires_clarification=False,
+                                targets=[RequestTarget(kind="task", id=41, quote="work out on Wednesday")])
+
+
+def test_changing_nothing_when_changes_were_asked_for_is_retried(agents):
+    script, seen = agents
+    script["characterizer"] = [TARGETED] * loop.MAX_ATTEMPTS
+    script["scheduler"] = [ScheduleProposal(), proposal("cancelled it")]
+
+    assert names(generate(script)) == ["cancelled it"]
+    assert any("changed nothing" in line for line in seen["scheduler_feedback"][1])
+    assert any('task 41: "work out on Wednesday"' in line for line in seen["scheduler_feedback"][1])
+
+
+def test_never_changing_anything_tells_the_user_what_it_could_not_find(agents):
+    script, _ = agents
+    script["characterizer"] = [TARGETED] * loop.MAX_ATTEMPTS
+    script["scheduler"] = [ScheduleProposal()] * loop.MAX_ATTEMPTS
+
+    with pytest.raises(PlanningFailed) as failure:
+        generate(script)
+    assert "couldn't find what to change for “work out on Wednesday”" in str(failure.value)
+
+
+def test_lasting_rules_ride_along_to_the_writer(agents):
+    script, _ = agents
+    remembering = CHARACTERIZED.model_copy(update={"remember": ["No workouts on Wednesdays."]})
+    script["characterizer"] = [remembering] * loop.MAX_ATTEMPTS
+    script["scheduler"] = [ScheduleProposal()] * loop.MAX_ATTEMPTS
+
+    result = generate(script)
+    assert result.remember == ["No workouts on Wednesdays."] and result.changes_nothing()

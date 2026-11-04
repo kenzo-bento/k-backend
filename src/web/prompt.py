@@ -45,6 +45,7 @@ async def create(
                 await queue.put(("complete", {
                     "tasks": [item.model_dump(mode="json") for item in result.items],
                     "series": [rule.model_dump(mode="json") for rule in result.series],
+                    "remembered": result.remembered,
                 }))
             except Duplicate as exc:
                 await queue.put(("error", {"message": str(exc.msg)}))

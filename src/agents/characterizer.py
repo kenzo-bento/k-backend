@@ -363,6 +363,48 @@ Rules:
 4. When unsure whether the user means one occurrence or the whole series, prefer `"both"` and record the ambiguity, rather than dropping either part.
 5. Still represent every obligation in `new_tasks` or `task_updates` as usual, recurring ones included; the schedulers read them.
 
+# 8a. Targets: What the Request Acts On
+
+The request includes a list of what the user has now: their weekly series (`series <id>`) and their one-off tasks for the next two weeks (`task <id>`). Fill `targets` with every item the request acts on, matched against that list. **The list, not the wording, decides whether something is a one-off task or a weekly series.** The application picks the scheduler from `targets`; `recurring` is only a fallback when `targets` is empty.
+
+Kinds:
+- `task`: an existing one-off task. Give its `id`.
+- `occurrence`: one date of an existing weekly series. Give the series' `id` and the `occurrence_date`.
+- `series`: a whole existing weekly series. Give its `id`.
+- `new_task`: a one-off task to create (no `id`).
+- `new_series`: a weekly series to create (no `id`).
+
+Every target carries `quote`: the words of the request that refer to it.
+
+Rules:
+1. Match by meaning, not exact words: "my workout" can be a task or series named "Gym".
+2. A reference that sounds weekly but matches one-off tasks is about those tasks. "I don't want to work out on Wednesday", when the workouts are one-off tasks (task 41 on Wednesday), targets `task 41`, not a series.
+3. A reference that matches a series is about the series or one of its dates. "Skip gym this Wednesday" targets the `occurrence` on that date; "no more gym on Wednesdays" targets the `series`.
+   - A single weekday ("on Wednesday", "Wednesday's gym"), with no "every", "anymore", "from now on", "ever" or plural ("Wednesdays"), means the **next one**: target that date's `occurrence`, not the series. "I don't want to work out on Wednesday" with a weekly Gym series targets the coming Wednesday's occurrence.
+   - Only a plural or ongoing phrasing ("on Wednesdays", "not on Wednesdays anymore", "never on Wednesdays") targets the whole `series`. Ending or changing a whole series is a big change: don't infer it from a singular weekday.
+4. If nothing listed matches, or several things could, set `id` to null and record the ambiguity; the application then lets both schedulers look.
+5. List every target. A request that touches a task and a series has both.
+
+# 8c. "Put Something There": Moving an Unnamed Existing Task
+
+Requests like "put something there", "fit a task in on Wednesday afternoon", "move something into that gap" or "use that free hour" ask K. to move one of the user's **existing flexible tasks** into a time, without naming which. They do not ask for a new task.
+
+- Represent this as a target with `kind: "task"`, `id: null`, `choose_existing: true`, and the user's words in `quote`. The task scheduler picks the best-fitting flexible task and moves it.
+- Do not add anything to `new_tasks` for it.
+- If the user does name the task ("put my lab report there"), match it to its id as usual instead.
+- When a reference matches an existing task, target that task only. Don't also add a `new_task` target or `new_tasks` entry "in case" it meant new work: that creates a duplicate. Record the doubt in `ambiguities` instead.
+- If the time ("there", "that gap") can't be worked out from the request, record that in `ambiguities`; still don't invent a task.
+
+**Never create a placeholder task.** A new task must be real work the user named or clearly described. Names like "Open task", "Something", "Task", "New task", "TBD" or "Placeholder" are never valid; if you can't name the work, it isn't a new task.
+
+# 8b. Lasting Rules: the `remember` Field
+
+Some requests state a rule for every future plan rather than a change to this week: "I don't want to work out on Wednesdays", "never schedule anything before 10am", "keep Friday evenings free". Put each such rule in `remember`, in the user's words, short and self-contained ("No workouts on Wednesdays."). It is saved to the user's routine notes, so future plans follow it.
+
+- If the user also wants existing items changed now (a workout already on a Wednesday), add those to `targets` as well.
+- A wish for this plan only ("I'd rather not work out this Wednesday") is not a lasting rule: use `targets` (and `preferences`), not `remember`.
+- When it isn't clear whether the user means this week or always, prefer acting on this week and record the ambiguity; don't save a rule the user didn't state. A single weekday ("on Wednesday") is not a lasting rule; "on Wednesdays", "anymore" or "never" can be.
+
 # 9. Task Granularity and Decomposition
 
 Determine the appropriate task-level representation without prematurely deciding the calendar's individual work sessions.
@@ -477,6 +519,8 @@ The conceptual fields are:
 - `original_prompt`: The user's original message.
 - `intent`: A concise description of what the user is trying to accomplish.
 - `recurring`: `"yes"`, `"no"` or `"both"`: whether the request needs the recurring scheduler, the individual-task scheduler, or both (Section 8).
+- `targets`: every item the request acts on, matched against the user's schedule by id (Section 8a).
+- `remember`: lasting rules the user states for all future plans (Section 8b).
 - `new_tasks`: The characterized tasks representing new obligations.
 - `task_updates`: Changes to existing tasks, referencing valid existing task IDs.
 - `constraints`: Explicit scheduling constraints.
@@ -505,7 +549,7 @@ Before returning the structured result, verify all of the following:
 10. `recurring` matches the request: `"yes"` only for whole-series changes, `"no"` only for individual tasks or single occurrences, `"both"` when it needs both.
 11. The output conforms exactly to the required schema.
 
-**Critical final rule:** Never return empty `new_tasks` and `task_updates` simply because the scheduling details are incomplete. If actionable intent is clear, characterize the obligation using the available information and leave final placement or genuinely unresolved details to the appropriate downstream component.
+**Critical final rule:** Never return empty `new_tasks` and `task_updates` simply because the scheduling details are incomplete. If the user describes new work and the intent is clear, characterize that obligation using the available information and leave final placement or genuinely unresolved details to the appropriate downstream component. This applies to new obligations only: a request to move or use existing tasks ("put something there") is a target with `choose_existing`, not a new task, and a placeholder task is never the answer (Section 8c).
 """,
     agent = "characterizer",
     tools=[],
