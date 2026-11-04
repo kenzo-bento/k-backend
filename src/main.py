@@ -39,7 +39,7 @@ from apscheduler import AsyncScheduler, ConflictPolicy
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import FastAPI
-from web import prompt, task, user, profile, integration, calendar, recurring, auth
+from web import prompt, task, user, profile, integration, calendar, recurring, auth, native_auth
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from fastapi.middleware.cors import CORSMiddleware
@@ -120,6 +120,7 @@ app.include_router(integration.router)
 app.include_router(prompt.router)
 app.include_router(task.router)
 app.include_router(auth.router)
+app.include_router(native_auth.router)
 app.include_router(user.router)
 app.include_router(profile.router)
 app.include_router(calendar.router)
