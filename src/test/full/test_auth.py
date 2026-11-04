@@ -100,6 +100,7 @@ def test_reusing_an_old_token_revokes_the_family(client, account, conn):
     _, response = account()
     old = response.cookies.get("k_refresh")
     new = refresh_with(client, old).cookies.get("k_refresh")
+    newest = refresh_with(client, new).cookies.get("k_refresh")  # the owner used the successor
     with conn:
         conn.execute("UPDATE refresh_token SET last_used_at = last_used_at - interval '1 minute'")
 
@@ -107,7 +108,23 @@ def test_reusing_an_old_token_revokes_the_family(client, account, conn):
 
     assert reused.status_code == 401
     assert 'k_refresh=""' in reused.headers["set-cookie"] or "max-age=0" in reused.headers["set-cookie"].lower()
-    assert refresh_with(client, new).status_code == 401  # the thief's copy is dead too
+    assert refresh_with(client, newest).status_code == 401  # every copy is dead
+
+
+def test_a_lost_refresh_response_keeps_the_browser_signed_in(client, account, conn):
+    _, response = account()
+    old = response.cookies.get("k_refresh")
+    refresh_with(client, old)  # the server rotates, but this response never arrives
+    with conn:
+        conn.execute("UPDATE refresh_token SET last_used_at = last_used_at - interval '1 minute'")
+
+    again = refresh_with(client, old)  # the next refresh still sends the old cookie
+
+    assert again.status_code == 200
+    assert again.json()["access_token"]
+    fresh = again.cookies.get("k_refresh")
+    assert fresh and fresh != old
+    assert refresh_with(client, fresh).status_code == 200
 
 
 def test_two_tabs_refreshing_at_once(client, account):

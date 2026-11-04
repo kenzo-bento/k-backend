@@ -89,20 +89,72 @@ def test_a_session_token_lasts_twelve_hours(conn, user):
         tokens.refresh(conn, issued.token)
 
 
+def outside_grace(conn, raw):
+    """Pretend ``raw`` was rotated a minute ago."""
+    with conn:
+        conn.execute("UPDATE refresh_token SET last_used_at = last_used_at - interval '1 minute'"
+                     " WHERE token_hash = %s", (tokens.hash_token(raw),))
+
+
 def test_reusing_a_replaced_token_revokes_the_family(conn, user):
     first = tokens.issue(conn, user.user_id, persistent=True)
     second = tokens.refresh(conn, first.token)
-    # The grace window has passed: the old token is presented again.
-    with conn:
-        conn.execute("UPDATE refresh_token SET last_used_at = last_used_at - interval '1 minute'"
-                     " WHERE token_hash = %s", (tokens.hash_token(first.token),))
+    third = tokens.refresh(conn, second.token)  # the successor was used: the owner has it
+    outside_grace(conn, first.token)
 
     with pytest.raises(tokens.InvalidRefreshToken, match="reused"):
         tokens.refresh(conn, first.token)
 
     assert all(row[3] is not None for row in rows(conn, user.user_id))
     with pytest.raises(tokens.InvalidRefreshToken):
-        tokens.refresh(conn, second.token)
+        tokens.refresh(conn, third.token)
+
+
+def test_a_lost_response_does_not_sign_the_browser_out(conn, user):
+    # The server rotated the token, but the new cookie never reached the
+    # browser, which presents the old one again at its next refresh.
+    first = tokens.issue(conn, user.user_id, persistent=True)
+    lost = tokens.refresh(conn, first.token)
+    outside_grace(conn, first.token)
+
+    recovered = tokens.refresh(conn, first.token)
+
+    assert recovered.token and recovered.token not in (first.token, lost.token)
+    assert tokens.refresh(conn, recovered.token).token  # the new cookie works
+    with pytest.raises(tokens.InvalidRefreshToken):  # the never-delivered one is retired
+        tokens.refresh(conn, lost.token)
+
+
+def test_a_lost_response_can_be_recovered_more_than_once(conn, user):
+    first = tokens.issue(conn, user.user_id, persistent=True)
+    for _ in range(3):
+        tokens.refresh(conn, first.token)
+        outside_grace(conn, first.token)
+    assert tokens.refresh(conn, first.token).token
+    family = {row[2] for row in rows(conn, user.user_id)}
+    assert len(family) == 1  # still one session
+
+
+def test_a_thief_replaying_an_old_token_is_caught_at_the_owners_next_refresh(conn, user):
+    first = tokens.issue(conn, user.user_id, persistent=True)
+    owners = tokens.refresh(conn, first.token)
+    outside_grace(conn, first.token)
+
+    tokens.refresh(conn, first.token)  # a copy of the old cookie, replayed
+
+    with pytest.raises(tokens.InvalidRefreshToken, match="reused"):
+        tokens.refresh(conn, owners.token)
+    assert all(row[3] is not None for row in rows(conn, user.user_id))
+
+
+def test_recovery_respects_the_absolute_cap(conn, user):
+    first = tokens.issue(conn, user.user_id, persistent=True)
+    tokens.refresh(conn, first.token)
+    outside_grace(conn, first.token)
+    shift(conn, first.token, expires_at=-timedelta(days=91), absolute_expires_at=-timedelta(days=91))
+    with pytest.raises(tokens.InvalidRefreshToken, match="expired"):
+        tokens.refresh(conn, first.token)
+    assert all(row[3] is None for row in rows(conn, user.user_id))  # nothing revoked
 
 
 def test_a_concurrent_refresh_inside_the_grace_window(conn, user):
