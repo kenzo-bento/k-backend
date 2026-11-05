@@ -1,10 +1,13 @@
 from dataclasses import dataclass, field
+from datetime import datetime
 import logging
+from typing import Literal
 
 from data import Connection
 from model.prompt import Prompt
 from model.task import CalendarItem, RecurringTask
 
+import data.recurring as recurring_data
 import data.task as data
 from validation.schedule import validate_proposal
 from workflows.feedback_loop import generate_schedule
@@ -15,17 +18,46 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class Removed:
+    """Something a prompt took off the schedule, as it was beforehand.
+
+    ``kind``: "task" (deleted), "occurrence" (one occurrence cancelled) or
+    "series" (a recurring task ended). Tasks and occurrences have their
+    old times; a series has its weekday (0 = Monday) instead.
+    """
+    kind: Literal["task", "occurrence", "series"]
+    name: str
+    category: str
+    start_time: datetime | None = None
+    end_time: datetime | None = None
+    day_of_week: int | None = None
+
+
+@dataclass
 class PromptResult:
     """What a prompt changed, for the client.
 
-    ``items``: tasks created or updated, and occurrences moved, as calendar
-    items. ``series``: recurring tasks created or changed (the rule in
-    effect from today). Deletions and cancellations aren't listed.
-    ``remembered``: lasting rules added to the user's routine notes.
+    ``created``/``updated``: one-off tasks, and ``moved``: occurrences moved,
+    as calendar items. ``new_series``/``changed_series``: recurring tasks
+    created or changed (the rule in effect from today). ``removed``: what
+    was deleted, cancelled or ended. ``remembered``: lasting rules added to
+    the user's routine notes.
     """
-    items: list[CalendarItem] = field(default_factory=list)
-    series: list[RecurringTask] = field(default_factory=list)
+    created: list[CalendarItem] = field(default_factory=list)
+    updated: list[CalendarItem] = field(default_factory=list)
+    moved: list[CalendarItem] = field(default_factory=list)
+    new_series: list[RecurringTask] = field(default_factory=list)
+    changed_series: list[RecurringTask] = field(default_factory=list)
+    removed: list[Removed] = field(default_factory=list)
     remembered: list[str] = field(default_factory=list)
+
+    @property
+    def items(self) -> list[CalendarItem]:
+        return [*self.created, *self.updated, *self.moved]
+
+    @property
+    def series(self) -> list[RecurringTask]:
+        return [*self.new_series, *self.changed_series]
 
 
 def _remember(conn: Connection, user_id: int, rules: list[str]) -> list[str]:
@@ -91,8 +123,10 @@ async def create(
     if on_status:
         await on_status("completed")
 
-    touched_occurrences = []
+    moved_occurrences = []
+    cancelled_occurrences = []
     series_changes = []
+    removed = []
 
     # One transaction: either the whole proposal lands or none of it does.
     # One-off tasks first, then single occurrences, then whole series: a
@@ -105,29 +139,41 @@ async def create(
         ]
         # archive_task deletes the task and records it in xtasks, so Google
         # sync never imports its event again.
-        deleted_events = [
-            integration.archive_task(conn, user_id, delete.task_id)
-            for delete in proposal.deletes
-        ]
+        deleted_events = []
+        for delete in proposal.deletes:
+            task = data.get_one(conn, delete.task_id, user_id)
+            removed.append(Removed(kind="task", name=task.name, category=task.category,
+                                   start_time=task.start_time, end_time=task.end_time))
+            deleted_events.append(integration.archive_task(conn, user_id, delete.task_id))
 
         for move in proposal.occurrence_moves:
             recurring.apply_move(conn, user_id, move.recurring_task_id, move.occurrence_date,
                                  data.request_to_utc(move.new_start_time, _tz(timezone)),
                                  data.request_to_utc(move.new_end_time, _tz(timezone)))
-            touched_occurrences.append((move.recurring_task_id, move.occurrence_date))
+            moved_occurrences.append((move.recurring_task_id, move.occurrence_date))
         for cancel in proposal.occurrence_cancels:
+            before = _current_occurrence(conn, user_id, cancel.recurring_task_id, cancel.occurrence_date)
             recurring.apply_cancel(conn, user_id, cancel.recurring_task_id, cancel.occurrence_date)
-            touched_occurrences.append((cancel.recurring_task_id, cancel.occurrence_date))
+            cancelled_occurrences.append((cancel.recurring_task_id, cancel.occurrence_date))
+            if before is not None:
+                removed.append(Removed(kind="occurrence", name=before.name, category=before.category,
+                                       start_time=before.start_time, end_time=before.end_time))
 
         for delete in proposal.recurring_deletes:
+            rule = recurring_data.get_one(conn, delete.recurring_task_id, user_id)
             series_changes.append(recurring.apply_delete(conn, delete.recurring_task_id, user_id))
-        for update in proposal.recurring_updates:
-            series_changes.append(recurring.apply_modify(conn, update.id, update.to_update(), user_id))
+            removed.append(Removed(kind="series", name=rule.title, category=rule.category,
+                                   day_of_week=rule.day_of_week))
+        changed_series = [
+            recurring.apply_modify(conn, update.id, update.to_update(), user_id)
+            for update in proposal.recurring_updates
+        ]
+        series_changes.extend(changed_series)
         new_series = recurring.create(conn, user_id, proposal.recurring_creates)
         remembered = _remember(conn, user_id, proposal.remember)
 
         moved = [
-            item for rule_id, day in touched_occurrences
+            item for rule_id, day in moved_occurrences
             if (item := _current_occurrence(conn, user_id, rule_id, day)) is not None
         ]
 
@@ -140,7 +186,7 @@ async def create(
         integration.push_task(conn, user_id, task)
     for event_id in deleted_events:
         integration.push_task_delete(conn, user_id, event_id)
-    for rule_id, day in touched_occurrences:
+    for rule_id, day in [*moved_occurrences, *cancelled_occurrences]:
         integration.push_occurrence(conn, user_id, rule_id, day)
     for change in series_changes:
         recurring.push_change(conn, user_id, change)
@@ -148,10 +194,13 @@ async def create(
         integration.push_series(conn, user_id, rule.id)
 
     return PromptResult(
+        created=[*map(CalendarItem.from_task, created)],
+        updated=[*map(CalendarItem.from_task, updated)],
+        moved=[*map(CalendarItem.from_occurrence, moved)],
+        new_series=new_series,
+        changed_series=[change.rule for change in changed_series if change.rule is not None],
+        removed=removed,
         remembered=remembered,
-        items=[*map(CalendarItem.from_task, [*created, *updated]),
-               *map(CalendarItem.from_occurrence, moved)],
-        series=[*new_series, *(change.rule for change in series_changes if change.rule is not None)],
     )
 
 

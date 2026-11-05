@@ -20,6 +20,29 @@ def sse_event(event: str, data: dict) -> str:
         f"data: {json.dumps(data)}\n\n"
     )
 
+def complete_event(result: service.PromptResult) -> dict:
+    """The final event of a prompt: everything it changed, each item and
+    series tagged with ``change`` ("created", "updated" or "moved"; series
+    "created" or "changed"), plus what it removed."""
+    from dataclasses import asdict
+
+    def tagged(models, change):
+        return [{**model.model_dump(mode="json"), "change": change} for model in models]
+
+    return {
+        "tasks": [*tagged(result.created, "created"), *tagged(result.updated, "updated"),
+                  *tagged(result.moved, "moved")],
+        "series": [*tagged(result.new_series, "created"), *tagged(result.changed_series, "changed")],
+        "removed": [
+            {**asdict(item),
+             "start_time": item.start_time.isoformat() if item.start_time else None,
+             "end_time": item.end_time.isoformat() if item.end_time else None}
+            for item in result.removed
+        ],
+        "remembered": result.remembered,
+    }
+
+
 router = APIRouter(prefix = "/prompt")
 
 _running: set[asyncio.Task] = set()
@@ -42,11 +65,7 @@ async def create(
                 result = await service.create(
                     conn, prompt, current_user.user_id, current_user.timezone, on_status = on_status
                 )
-                await queue.put(("complete", {
-                    "tasks": [item.model_dump(mode="json") for item in result.items],
-                    "series": [rule.model_dump(mode="json") for rule in result.series],
-                    "remembered": result.remembered,
-                }))
+                await queue.put(("complete", complete_event(result)))
             except Duplicate as exc:
                 await queue.put(("error", {"message": str(exc.msg)}))
             except RuntimeError as exc:

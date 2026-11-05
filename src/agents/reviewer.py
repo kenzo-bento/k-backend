@@ -37,6 +37,8 @@ Inspect the supplied scheduling proposal and relevant context, including:
 - The scheduler's score and component costs, if available.
 - Any previous reviewer feedback, if the proposal is being revised.
 
+In recurring creates and updates, `day_of_week` is 0 for Monday through 6 for Sunday.
+
 Follow the application's actual schemas and tool contracts. Do not assume that fields or data sources exist merely because they are mentioned in this prompt.
 
 ### Step 2: Read the Existing Schedule You Are Given

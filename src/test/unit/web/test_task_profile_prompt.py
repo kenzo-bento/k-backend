@@ -177,8 +177,10 @@ def post_prompt(client, text="plan my week"):
 
 def test_prompt_streams_status_then_the_tasks(client_for, prompt_result, sse_events):
     from model.task import CalendarItem
-    from service.prompt import PromptResult
-    recorder = prompt_result(PromptResult(items=[CalendarItem.from_task(TASK)]),
+    from service.prompt import PromptResult, Removed
+    gone = Removed(kind="task", name="Dentist", category="personal",
+                   start_time=START, end_time=START + timedelta(hours=1))
+    recorder = prompt_result(PromptResult(updated=[CalendarItem.from_task(TASK)], removed=[gone]),
                              stages=["characterizing", "scheduling", "reviewing"])
 
     response = post_prompt(client_for(web_prompt.router))
@@ -188,8 +190,12 @@ def test_prompt_streams_status_then_the_tasks(client_for, prompt_result, sse_eve
     events = sse_events(response)
     assert [name for name, _ in events] == ["status", "status", "status", "complete"]
     assert [data["stage"] for _, data in events[:3]] == ["characterizing", "scheduling", "reviewing"]
-    assert [t["id"] for t in events[-1][1]["tasks"]] == [5]
+    assert [(t["id"], t["change"]) for t in events[-1][1]["tasks"]] == [(5, "updated")]
     assert events[-1][1]["series"] == []
+    assert events[-1][1]["removed"] == [{
+        "kind": "task", "name": "Dentist", "category": "personal", "day_of_week": None,
+        "start_time": START.isoformat(), "end_time": (START + timedelta(hours=1)).isoformat(),
+    }]
     assert recorder.call == ("plan my week", 1, "Europe/London")
     assert recorder.conn.closed
 

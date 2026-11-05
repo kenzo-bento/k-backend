@@ -65,8 +65,10 @@ def test_creates_and_updates_tasks(conn, user, make_task, propose, now):
 
     result = run(conn, user, "add study time", "Europe/London")
 
+    assert [item.name for item in result.created] == ["Study"]
+    assert [item.name for item in result.updated] == ["Laundry"]
     assert [(item.kind, item.name) for item in result.items] == [("task", "Study"), ("task", "Laundry")]
-    assert result.series == []
+    assert result.series == [] and result.removed == []
     assert task_data.get_one(conn, existing.id, user.user_id).start_time == now + timedelta(hours=12)
     assert calls[0]["user_prompt"] == "add study time"
     assert calls[0]["timezone"] == "Europe/London"
@@ -75,7 +77,7 @@ def test_creates_and_updates_tasks(conn, user, make_task, propose, now):
 def test_empty_proposal_changes_nothing(conn, user, propose):
     propose(ScheduleProposal())
     result = run(conn, user)
-    assert (result.items, result.series) == ([], [])
+    assert (result.items, result.series, result.removed) == ([], [], [])
     assert task_data.get_all(conn, user.user_id) == []
 
 
@@ -126,8 +128,12 @@ def test_applies_deletes(conn, user, make_task, propose, fake_google, connect_go
     event_id = mapping.get_google_event_id(conn, user.user_id, doomed.id)
 
     propose(ScheduleProposal(deletes=[InternalTaskDelete(task_id=doomed.id)]))
-    run(conn, user)
+    result = run(conn, user)
 
+    assert result.items == []
+    [removed] = result.removed
+    assert (removed.kind, removed.name, removed.start_time, removed.end_time) == (
+        "task", "Cancelled class", doomed.start_time, doomed.end_time)
     with pytest.raises(Missing):
         task_data.get_one(conn, doomed.id, user.user_id)
     assert ("delete", event_id) in fake_google.calls
@@ -183,7 +189,9 @@ def test_an_occurrence_move_writes_a_moved_exception(conn, user, propose, choir)
         reason="Clashes with the exam review",
     )]))
 
-    [item] = run(conn, user).items
+    result = run(conn, user)
+    [item] = result.moved
+    assert result.items == [item]
 
     assert (item.kind, item.recurring_task_id, item.occurrence_date, item.moved) == ("occurrence", rule.id, tomorrow(), True)
     [exception] = exceptions_data.get_for_rule(conn, user.user_id, rule.id)
@@ -199,7 +207,11 @@ def test_an_occurrence_cancel_writes_a_cancelled_exception(conn, user, propose, 
     propose(ScheduleProposal(occurrence_cancels=[OccurrenceCancel(
         recurring_task_id=rule.id, occurrence_date=tomorrow(), reason="User is travelling")]))
 
-    run(conn, user)
+    result = run(conn, user)
+
+    assert result.items == []
+    [removed] = result.removed
+    assert (removed.kind, removed.name, removed.start_time) == ("occurrence", "Choir", at(tomorrow(), 19))
 
     [exception] = exceptions_data.get_for_rule(conn, user.user_id, rule.id)
     assert exception.kind == "cancelled"
@@ -215,7 +227,8 @@ def test_recurring_updates_change_the_series_from_today(conn, user, propose, cho
     result = run(conn, user)
 
     # Not started yet, so changed in place.
-    assert [series.id for series in result.series] == [rule.id]
+    assert [series.id for series in result.changed_series] == [rule.id]
+    assert result.new_series == [] and result.removed == []
     assert recurring_data.get_one(conn, rule.id, user.user_id).start_time == time(18)
 
 
@@ -226,8 +239,11 @@ def test_recurring_deletes_end_the_series(conn, user, propose, choir, fake_googl
     integration.push_series(conn, user.user_id, rule.id)
     propose(ScheduleProposal(recurring_deletes=[InternalRecurringTaskDelete(recurring_task_id=rule.id)]))
 
-    assert run(conn, user).series == []
+    result = run(conn, user)
 
+    assert result.series == []
+    [removed] = result.removed
+    assert (removed.kind, removed.name, removed.day_of_week) == ("series", "Choir", rule.day_of_week)
     assert recurring_data.get_all(conn, user.user_id) == []
     assert fake_google.store == {}
 
