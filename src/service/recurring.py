@@ -103,6 +103,8 @@ def occurrence_task(rule: RecurringTask, day: date) -> TaskCreate:
         priority=OCCURRENCE_PRIORITY,
         fixed=rule.fixed,
         category=rule.category,
+        reminder_enabled=rule.reminder_enabled,
+        reminder_minutes_before=rule.reminder_minutes_before,
     )
 
 
@@ -137,6 +139,8 @@ def occurrence(rule: RecurringTask, day: date, exception: RecurringException | N
         priority=OCCURRENCE_PRIORITY,
         is_exception=exception is not None,
         moved=(start, end) != (base.start_time, base.end_time),
+        reminder_enabled=rule.reminder_enabled,
+        reminder_minutes_before=rule.reminder_minutes_before,
     )
 
 
@@ -303,6 +307,7 @@ def modify(conn: Connection, id: int, update: RecurringTaskUpdate, user_id: int)
     the rule in effect from today (a new one if the series was split)."""
     with conn:
         change = apply_modify(conn, id, update, user_id)
+    _sync_reminders(conn, user_id)
     push_change(conn, user_id, change)
     return change.rule
 
@@ -311,6 +316,7 @@ def delete(conn: Connection, id: int, user_id: int) -> None:
     """``apply_delete`` in its own transaction, mirrored to Google."""
     with conn:
         change = apply_delete(conn, id, user_id)
+    _sync_reminders(conn, user_id)
     push_change(conn, user_id, change)
 
 
@@ -402,6 +408,7 @@ def apply_detach(
     [task] = task_data.create(conn, [TaskCreate(
         name=item.name, start_time=item.start_time, end_time=item.end_time,
         priority=item.priority, fixed=item.fixed, category=item.category,
+        reminder_enabled=item.reminder_enabled, reminder_minutes_before=item.reminder_minutes_before,
     )], user_id)
     if item.completed:
         task = task_data.modify(conn, task.id, TaskUpdate(completed=True, fixed=task.fixed), user_id)
@@ -415,8 +422,16 @@ def _occurrence_op(apply, conn, user_id, recurring_task_id, day, *args):
     """Run one apply_* in its own transaction and push the occurrence."""
     with conn:
         result = apply(conn, user_id, recurring_task_id, day, *args)
+    _sync_reminders(conn, user_id)
     integration.push_occurrence(conn, user_id, recurring_task_id, day)
     return result
+
+
+def _sync_reminders(conn, user_id) -> None:
+    """Requeue the user's reminders after a committed change (see
+    service.notifications; imported here because it imports this module)."""
+    import service.notifications as notifications
+    notifications.sync_after_commit(conn, user_id)
 
 
 def move(conn, user_id, recurring_task_id, day, new_start, new_end):

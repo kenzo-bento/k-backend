@@ -52,6 +52,8 @@ def row_to_model(row: tuple) -> Task:
         updated_at = stored_to_utc(row[9]),
         source = row[10],
         project_id = row[11],
+        reminder_enabled = row[12],
+        reminder_minutes_before = row[13],
     )
 
 def model_to_dict(
@@ -141,6 +143,22 @@ def get_previous_week(conn: Connection, user_id: int) -> list[Task]:
     now = datetime.now(timezone.utc)
     return _overlapping(conn, user_id, now - timedelta(days = 7), now)
 
+def get_reminder_candidates(
+    conn: Connection,
+    user_id: int,
+    start_after: datetime,
+    start_until: datetime,
+) -> list[Task]:
+    """Unfinished tasks with reminders on, starting in ``start_after``..``start_until``."""
+    qry = """
+        SELECT * FROM task
+        WHERE user_id = %(user_id)s AND NOT completed AND reminder_enabled
+          AND start_time > %(after)s AND start_time <= %(until)s
+        ORDER BY start_time, id
+    """
+    params = {"user_id": user_id, "after": start_after, "until": start_until}
+    return [row_to_model(row) for row in conn.execute(qry, params).fetchall()]
+
 def get_by_project(conn: Connection, user_id: int, project_id: int) -> list[Task]:
     """The user's tasks linked to this project, earliest first."""
     qry = """
@@ -195,10 +213,11 @@ def create(
     qry = """
         INSERT INTO task
         (user_id, name, start_time, end_time, completed,
-         priority, fixed, category, updated_at, source, project_id)
+         priority, fixed, category, updated_at, source, project_id,
+         reminder_enabled, reminder_minutes_before)
         VALUES (%(user_id)s, %(name)s, %(start_time)s, %(end_time)s, %(completed)s,
                 %(priority)s, %(fixed)s, %(category)s, %(updated_at)s, %(source)s,
-                %(project_id)s)
+                %(project_id)s, %(reminder_enabled)s, %(reminder_minutes_before)s)
         RETURNING id
     """
 

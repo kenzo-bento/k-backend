@@ -107,4 +107,9 @@ def logout_all(
     """Revoke every refresh token of the user: signed out on every device
     once their current access tokens (at most 15 minutes) run out."""
     tokens.revoke_all(conn, current_user.user_id)
+    # Signed out everywhere means no reminders anywhere either, until a
+    # device signs in again and re-registers.
+    import data.notifications as push_devices
+    with conn:
+        push_devices.deactivate_all(conn, current_user.user_id)
     clear_refresh_cookie(response)

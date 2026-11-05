@@ -131,6 +131,10 @@ async def create(
             if (item := _current_occurrence(conn, user_id, rule_id, day)) is not None
         ]
 
+    # Reminders follow the committed plan (never the agents themselves).
+    import service.notifications as notifications
+    notifications.sync_after_commit(conn, user_id)
+
     # Mirror to Google after the commit; failures are logged, not raised.
     for task in [*created, *updated]:
         integration.push_task(conn, user_id, task)

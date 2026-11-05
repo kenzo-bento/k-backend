@@ -3,6 +3,20 @@ from datetime import date, time
 from typing import Literal
 from datetime import datetime
 
+# Reminders: by default 15 minutes before a task starts; 0 means "when it
+# starts", and at most a week ahead (the database checks the same range).
+REMINDER_DEFAULT_MINUTES = 15
+REMINDER_MAX_MINUTES = 10080
+REMINDER_MINUTES_DESCRIPTION = (
+    "How many minutes before the start to send a reminder (0 = when it starts, "
+    "at most 10080 = one week). Leave the default 15 unless the user asks for "
+    "a different time, e.g. 'remind me an hour before' = 60."
+)
+REMINDER_ENABLED_DESCRIPTION = (
+    "Whether to send a reminder before this starts. Leave true unless the user "
+    "asks not to be reminded or notified about it."
+)
+
 class TaskCreate(BaseModel):
     name: str
     start_time: datetime
@@ -11,6 +25,11 @@ class TaskCreate(BaseModel):
     fixed: bool
     category: Literal["work", "personal"]
     project_id: int | None = None
+    reminder_enabled: bool = Field(default=True, description=REMINDER_ENABLED_DESCRIPTION)
+    reminder_minutes_before: int = Field(
+        default=REMINDER_DEFAULT_MINUTES, ge=0, le=REMINDER_MAX_MINUTES,
+        description=REMINDER_MINUTES_DESCRIPTION,
+    )
 
     @model_validator(mode="after")
     def validate_time_range(self):
@@ -34,6 +53,8 @@ class TaskUpdate(BaseModel):
     fixed: bool
     category: Literal["work", "personal"] | None = None
     project_id: int | None = None
+    reminder_enabled: bool | None = None
+    reminder_minutes_before: int | None = Field(default=None, ge=0, le=REMINDER_MAX_MINUTES)
 
 
 class InternalTaskUpdate(BaseModel):
@@ -46,6 +67,10 @@ class InternalTaskUpdate(BaseModel):
     fixed: bool
     category: Literal["work", "personal"] | None = None
     project_id : int | None = None
+    reminder_enabled: bool | None = Field(default=None, description=REMINDER_ENABLED_DESCRIPTION)
+    reminder_minutes_before: int | None = Field(
+        default=None, ge=0, le=REMINDER_MAX_MINUTES, description=REMINDER_MINUTES_DESCRIPTION,
+    )
 
 
 class Task(BaseModel):
@@ -61,6 +86,8 @@ class Task(BaseModel):
     # Google event ID the task was imported from; None if created in K.
     source: str | None = None
     project_id : int | None = None
+    reminder_enabled: bool = True
+    reminder_minutes_before: int = REMINDER_DEFAULT_MINUTES
 
     @model_validator(mode="after")
     def validate_time_range(self):
@@ -80,6 +107,11 @@ class RecurringTaskCreate(BaseModel):
 
     category: Literal["work", "personal"]
     timezone: str
+    reminder_enabled: bool = Field(default=True, description=REMINDER_ENABLED_DESCRIPTION)
+    reminder_minutes_before: int = Field(
+        default=REMINDER_DEFAULT_MINUTES, ge=0, le=REMINDER_MAX_MINUTES,
+        description=REMINDER_MINUTES_DESCRIPTION,
+    )
 
 class RecurringTask(BaseModel):
     id: int
@@ -94,6 +126,8 @@ class RecurringTask(BaseModel):
 
     category: Literal["work", "personal"]
     timezone: str
+    reminder_enabled: bool = True
+    reminder_minutes_before: int = REMINDER_DEFAULT_MINUTES
 
 class RecurringTaskUpdate(BaseModel):
     """Partial update: only the fields that are set change.
@@ -112,6 +146,8 @@ class RecurringTaskUpdate(BaseModel):
 
     category: Literal["work", "personal"] | None = None
     timezone: str | None = None
+    reminder_enabled: bool | None = None
+    reminder_minutes_before: int | None = Field(default=None, ge=0, le=REMINDER_MAX_MINUTES)
 
 class InternalTaskDelete(BaseModel):
     task_id: int
@@ -136,6 +172,10 @@ class InternalRecurringTaskUpdate(BaseModel):
 
     category: Literal["work", "personal"] | None = None
     timezone: str | None = None
+    reminder_enabled: bool | None = Field(default=None, description=REMINDER_ENABLED_DESCRIPTION)
+    reminder_minutes_before: int | None = Field(
+        default=None, ge=0, le=REMINDER_MAX_MINUTES, description=REMINDER_MINUTES_DESCRIPTION,
+    )
 
     def to_update(self) -> RecurringTaskUpdate:
         """The equivalent ``RecurringTaskUpdate`` for the data layer."""
@@ -186,6 +226,9 @@ class Occurrence(BaseModel):
     is_exception: bool = False
     # At a different time than the rule gives.
     moved: bool = False
+    # The series' reminder preference.
+    reminder_enabled: bool = True
+    reminder_minutes_before: int = REMINDER_DEFAULT_MINUTES
 
 
 class CalendarItem(BaseModel):
@@ -210,6 +253,8 @@ class CalendarItem(BaseModel):
     occurrence_date: date | None = None
     is_exception: bool = False
     moved: bool = False
+    reminder_enabled: bool = True
+    reminder_minutes_before: int = REMINDER_DEFAULT_MINUTES
 
     @classmethod
     def from_task(cls, task: Task) -> "CalendarItem":

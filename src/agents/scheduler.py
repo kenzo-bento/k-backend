@@ -145,6 +145,12 @@ Each task must:
 - Avoid duplicating existing tasks.
 - Use only supported categories and fields.
 
+Reminders: every task and recurring task reminds the user 15 minutes before it starts unless told otherwise.
+- Keep `reminder_enabled: true` and `reminder_minutes_before: 15` by default.
+- When the user asks for a different time, set `reminder_minutes_before` in minutes ("an hour before" = 60, "a day before" = 1440, "when it starts" = 0).
+- When the user asks not to be reminded or notified about something, set `reminder_enabled: false`.
+- To change the reminder of an existing task or series, use an update with only those fields.
+
 ### B. Update Existing Tasks
 
 Use `updates` to modify existing tasks.

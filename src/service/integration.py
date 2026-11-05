@@ -1466,6 +1466,13 @@ def sync_google_changes(conn: Connection, user_id: int) -> dict[str, int]:
         with conn:
             google_data.set_sync_token(conn, user_id, next_token)
 
+    # Imported and updated events are tasks like any other: one reconcile
+    # covers them all, and reminders are keyed by task, so re-importing an
+    # event never adds a second reminder.
+    if outcomes:
+        import service.notifications as notifications
+        notifications.sync_after_commit(conn, user_id)
+
     return dict(outcomes)
 
 

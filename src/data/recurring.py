@@ -18,7 +18,8 @@ from model.task import RecurringTask, RecurringTaskCreate, RecurringTaskUpdate
 # Selected by name, so the row layout doesn't depend on column order.
 COLUMNS = (
     "id, title, day_of_week, start_time, end_time, fixed,"
-    " start_date, end_date, category, timezone"
+    " start_date, end_date, category, timezone,"
+    " reminder_enabled, reminder_minutes_before"
 )
 
 
@@ -34,6 +35,8 @@ def row_to_model(row: tuple) -> RecurringTask:
         end_date = row[7],
         category = row[8],
         timezone = row[9],
+        reminder_enabled = row[10],
+        reminder_minutes_before = row[11],
     )
 
 
@@ -103,10 +106,12 @@ def create(
     qry = f"""
         INSERT INTO recurring_task
         (user_id, title, day_of_week, start_time, end_time, fixed,
-         start_date, end_date, category, timezone, created_at, updated_at)
+         start_date, end_date, category, timezone, created_at, updated_at,
+         reminder_enabled, reminder_minutes_before)
         VALUES (%(user_id)s, %(title)s, %(day_of_week)s, %(start_time)s, %(end_time)s,
                 %(fixed)s, %(start_date)s, %(end_date)s, %(category)s, %(timezone)s,
-                %(created_at)s, %(updated_at)s)
+                %(created_at)s, %(updated_at)s,
+                %(reminder_enabled)s, %(reminder_minutes_before)s)
         RETURNING {COLUMNS}
     """
 

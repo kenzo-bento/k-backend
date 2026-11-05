@@ -3,6 +3,7 @@ from data import Connection
 from model.task import Task, TaskUpdate, TaskCreate
 import data.task as data
 import service.integration as integration
+import service.notifications as notifications
 from error import Overlap
 from helper.time import resolve_timezone
 
@@ -42,6 +43,7 @@ def create(
 
         [created] = data.create(conn, [task], user_id, timezone)
 
+    notifications.sync_after_commit(conn, user_id)
     integration.push_task(conn, user_id, created)
 
     return created
@@ -60,6 +62,7 @@ def modify(
     with conn:
         modified = data.modify(conn, id, task, user_id, timezone)
 
+    notifications.sync_after_commit(conn, user_id)
     integration.push_task(conn, user_id, modified)
 
     return modified
@@ -69,4 +72,5 @@ def delete(conn: Connection, id: int, user_id: int) -> None:
     with conn:
         event_id = integration.archive_task(conn, user_id, id)
 
+    notifications.sync_after_commit(conn, user_id)
     integration.push_task_delete(conn, user_id, event_id)
