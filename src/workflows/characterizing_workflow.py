@@ -9,11 +9,43 @@ def _feedback_section(feedback) -> str:
     return "\n".join(f"- {line}" for line in feedback)
 
 
-async def run_characterizer(user_id, tz_name, feedback, user_prompt):
+def _request_section(user_prompt, follow_up) -> str:
+    """The request as the characterizer reads it: the user's words, or, for
+    an answer to K.'s question, the original request with the question and
+    the answer."""
+    if follow_up is None:
+        return f"""User's request:
+    {user_prompt}"""
+    return f"""User's original request:
+    {follow_up.original_prompt}
+
+    K. asked: {follow_up.question}
+    The user answered: {follow_up.answer}
+
+    Interpret the original request with this answer. This is already an
+    answer: set clarification to null and make your best reading of
+    anything still unclear."""
+
+
+VOICE_NOTE = """
+    This was said aloud to Siri. Set request_type: "question" if it only
+    asks about the schedule (then fill question_range), "dismiss" if it
+    ends the conversation ("no", "that's all", "nope, thanks"), otherwise
+    "plan". Write summary and any clarification question to be read aloud:
+    short, plain, times and dates as people say them ("Monday the 9th at
+    3 PM"), no symbols or ISO dates."""
+
+TEXT_NOTE = """
+    This was typed in the app. Set request_type to "plan"."""
+
+
+async def run_characterizer(user_id, tz_name, feedback, user_prompt, follow_up=None, channel="text"):
     """Read ``user_prompt`` as a CharacterizedRequest.
 
     On a retry, ``feedback`` holds why earlier attempts were rejected; it is
-    in the prompt so a misreading is corrected, not repeated.
+    in the prompt so a misreading is corrected, not repeated. ``follow_up``
+    (model.prompt.FollowUp) is set when the request answers K.'s question.
+    ``channel`` is "voice" for Siri, "text" for the app.
     """
     listed, _ = inventory(user_id, tz_name)
     characterizer_result = await characterizer_agent.ainvoke(
@@ -25,8 +57,8 @@ async def run_characterizer(user_id, tz_name, feedback, user_prompt):
     Now: {describe_now(tz_name)}. Resolve relative dates ("tomorrow",
     "Friday", "next week") against this.
 
-    User's request:
-    {user_prompt}
+    {_request_section(user_prompt, follow_up)}
+    {VOICE_NOTE if channel == "voice" else TEXT_NOTE}
 
     What the user has now (match references in the request to these):
     {listed}
@@ -36,8 +68,10 @@ async def run_characterizer(user_id, tz_name, feedback, user_prompt):
 
     Interpret the request as a CharacterizedRequest. Fill targets with
     every item the request acts on, by its id above; whether something is a
-    one-off task or a weekly series is decided by this list, not by the
-    wording. Put lasting rules for all future plans in remember.
+    one-off task, a weekly series or an all-day item is decided by this
+    list, not by the wording. New all-day items (dates, no time of day) go
+    in new_all_day_tasks. Put lasting rules for all future plans in
+    remember.
 
     If the feedback shows an earlier reading of the request was wrong,
     correct that reading. Do not invent tasks, deadlines, or constraints,

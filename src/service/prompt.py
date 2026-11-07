@@ -1,9 +1,10 @@
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 import logging
 from typing import Literal
 
 from data import Connection
+from model.all_day import AllDayTask
 from model.prompt import Prompt
 from model.task import CalendarItem, RecurringTask
 
@@ -11,6 +12,7 @@ import data.recurring as recurring_data
 import data.task as data
 from validation.schedule import validate_proposal
 from workflows.feedback_loop import generate_schedule
+import service.all_day as all_day
 import service.integration as integration
 import service.recurring as recurring
 
@@ -21,16 +23,19 @@ logger = logging.getLogger(__name__)
 class Removed:
     """Something a prompt took off the schedule, as it was beforehand.
 
-    ``kind``: "task" (deleted), "occurrence" (one occurrence cancelled) or
-    "series" (a recurring task ended). Tasks and occurrences have their
-    old times; a series has its weekday (0 = Monday) instead.
+    ``kind``: "task" (deleted), "occurrence" (one occurrence cancelled),
+    "series" (a recurring task ended) or "all_day" (an all-day item
+    deleted). Tasks and occurrences have their old times; a series has its
+    weekday (0 = Monday) instead; an all-day item its dates.
     """
-    kind: Literal["task", "occurrence", "series"]
+    kind: Literal["task", "occurrence", "series", "all_day"]
     name: str
     category: str
     start_time: datetime | None = None
     end_time: datetime | None = None
     day_of_week: int | None = None
+    start_date: date | None = None
+    end_date: date | None = None
 
 
 @dataclass
@@ -39,7 +44,8 @@ class PromptResult:
 
     ``created``/``updated``: one-off tasks, and ``moved``: occurrences moved,
     as calendar items. ``new_series``/``changed_series``: recurring tasks
-    created or changed (the rule in effect from today). ``removed``: what
+    created or changed (the rule in effect from today).
+    ``all_day_created``/``all_day_updated``: all-day items. ``removed``: what
     was deleted, cancelled or ended. ``remembered``: lasting rules added to
     the user's routine notes.
     """
@@ -50,6 +56,8 @@ class PromptResult:
     changed_series: list[RecurringTask] = field(default_factory=list)
     removed: list[Removed] = field(default_factory=list)
     remembered: list[str] = field(default_factory=list)
+    all_day_created: list[AllDayTask] = field(default_factory=list)
+    all_day_updated: list[AllDayTask] = field(default_factory=list)
 
     @property
     def items(self) -> list[CalendarItem]:
@@ -101,6 +109,7 @@ async def create(
     user_id: int,
     timezone: str | None = None,
     on_status = None,
+    on_understood = None,
 ) -> PromptResult:
     """Turn a free-text request into persisted schedule changes.
 
@@ -111,13 +120,25 @@ async def create(
 
     ``timezone`` is the user's own zone: the agents reason in it, and any
     timestamp that arrives without an offset is read as local time there.
+
+    Raises ``Answered`` (nothing written) for a spoken question or "that's
+    all" (``prompt.channel == "voice"``). Raises ``ClarificationNeeded`` (nothing written) when K. has to ask the
+    user first; only when ``prompt.allow_clarification``. For an answer
+    (``prompt.follow_up``) the original request and the answer together are
+    the user's words the validator and reviewer check against.
     """
+    follow_up = prompt.follow_up
+    user_words = f"{follow_up.original_prompt}\n{follow_up.answer}" if follow_up else prompt.input
     proposal = await generate_schedule(
         user_id=user_id,
-        user_prompt=prompt.input,
+        user_prompt=user_words,
         timezone=timezone,
         validate_proposal=validate_proposal,
         on_status = on_status,
+        on_understood = on_understood,
+        allow_clarification = prompt.allow_clarification,
+        follow_up = follow_up,
+        channel = prompt.channel,
     )
 
     if on_status:
@@ -129,8 +150,9 @@ async def create(
     removed = []
 
     # One transaction: either the whole proposal lands or none of it does.
-    # One-off tasks first, then single occurrences, then whole series: a
-    # series split moves the exceptions written just before to the new rule.
+    # One-off tasks first, then all-day items, then single occurrences,
+    # then whole series: a series split moves the exceptions written just
+    # before to the new rule.
     with conn:
         created = data.create(conn, proposal.tasks, user_id, timezone)
         updated = [
@@ -145,6 +167,18 @@ async def create(
             removed.append(Removed(kind="task", name=task.name, category=task.category,
                                    start_time=task.start_time, end_time=task.end_time))
             deleted_events.append(integration.archive_task(conn, user_id, delete.task_id))
+
+        all_day_created = all_day.apply_create(conn, user_id, proposal.all_day_creates)
+        all_day_updated = [
+            all_day.apply_modify(conn, update.id, update.to_update(), user_id)
+            for update in proposal.all_day_updates
+        ]
+        deleted_all_day_events = []
+        for delete in proposal.all_day_deletes:
+            gone, event_id = all_day.apply_delete(conn, delete.all_day_task_id, user_id)
+            deleted_all_day_events.append(event_id)
+            removed.append(Removed(kind="all_day", name=gone.name, category=gone.category,
+                                   start_date=gone.start_date, end_date=gone.end_date))
 
         for move in proposal.occurrence_moves:
             recurring.apply_move(conn, user_id, move.recurring_task_id, move.occurrence_date,
@@ -192,6 +226,10 @@ async def create(
         recurring.push_change(conn, user_id, change)
     for rule in new_series:
         integration.push_series(conn, user_id, rule.id)
+    for item in [*all_day_created, *all_day_updated]:
+        all_day.google.push(conn, user_id, item)
+    for event_id in deleted_all_day_events:
+        all_day.google.push_delete(conn, user_id, event_id)
 
     return PromptResult(
         created=[*map(CalendarItem.from_task, created)],
@@ -201,6 +239,8 @@ async def create(
         changed_series=[change.rule for change in changed_series if change.rule is not None],
         removed=removed,
         remembered=remembered,
+        all_day_created=all_day_created,
+        all_day_updated=all_day_updated,
     )
 
 

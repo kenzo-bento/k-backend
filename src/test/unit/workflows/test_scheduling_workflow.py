@@ -1,5 +1,5 @@
 """workflows.scheduling_workflow.run_scheduler: routing a characterized
-request to the task scheduler, the recurring scheduler, or both."""
+request to the task, recurring and all-day schedulers."""
 
 import asyncio
 from datetime import date, datetime, time, timedelta, timezone
@@ -9,7 +9,8 @@ import pytest
 import workflows.scheduling_workflow as workflow
 from model.task import InternalRecurringTaskDelete, InternalTaskUpdate, RecurringTaskCreate, TaskCreate
 from schemas.characterized_request import CharacterizedRequest
-from schemas.schedule import RecurringProposal, ScheduleProposal, TaskProposal
+from model.all_day import AllDayTaskCreate
+from schemas.schedule import AllDayProposal, RecurringProposal, ScheduleProposal, TaskProposal, UnmatchedRef
 
 START = datetime(2027, 1, 4, 9, tzinfo=timezone.utc)
 TASKS = TaskProposal(tasks=[TaskCreate(name="Essay", start_time=START, end_time=START + timedelta(hours=1),
@@ -18,17 +19,24 @@ RECURRING = RecurringProposal(recurring_creates=[RecurringTaskCreate(
     title="Choir", day_of_week=1, start_time=time(19), end_time=time(21), fixed=True,
     start_date=date(2027, 1, 5), category="personal", timezone="UTC",
 )])
+ALL_DAY = AllDayProposal(all_day_creates=[AllDayTaskCreate(
+    name="Mom's birthday", start_date=date(2027, 1, 9), fixed=True, category="personal",
+)])
+
+# The old yes/no/both routes, as scheduler lists.
+ROUTES = {"no": ["task"], "yes": ["recurring"], "both": ["task", "recurring"], "all_day": ["all_day"],
+          "all": ["task", "recurring", "all_day"]}
 
 
-def characterized(recurring):
-    return CharacterizedRequest(original_prompt="p", intent="i", recurring=recurring,
+def characterized(route):
+    return CharacterizedRequest(original_prompt="p", intent="i", schedulers=ROUTES[route],
                                 requires_clarification=False)
 
 
 @pytest.fixture
 def agents(monkeypatch):
     """Stub both schedulers; ``results`` sets what each returns, ``calls`` records which ran."""
-    state = {"results": {"tasks": TASKS, "recurring": RECURRING}, "calls": [], "kwargs": {}}
+    state = {"results": {"tasks": TASKS, "recurring": RECURRING, "all_day": ALL_DAY}, "calls": [], "kwargs": {}}
 
     def stub(name):
         async def run(user_id, characterized, profile, feedback, tz, **kwargs):
@@ -39,6 +47,7 @@ def agents(monkeypatch):
 
     monkeypatch.setattr(workflow, "run_task_scheduler", stub("tasks"))
     monkeypatch.setattr(workflow, "run_recurring_scheduler", stub("recurring"))
+    monkeypatch.setattr(workflow, "run_all_day_scheduler", stub("all_day"))
     return state
 
 
@@ -64,6 +73,20 @@ def test_both_runs_both_and_combines_their_parts(agents):
     proposal = run("both")
     assert sorted(agents["calls"]) == ["recurring", "tasks"]
     assert (proposal.tasks, proposal.recurring_creates) == (TASKS.tasks, RECURRING.recurring_creates)
+    assert proposal.all_day_creates == []
+
+
+def test_all_day_runs_only_the_all_day_scheduler(agents):
+    proposal = run("all_day")
+    assert agents["calls"] == ["all_day"]
+    assert proposal == ScheduleProposal.combine(all_day=ALL_DAY)
+
+
+def test_all_three_run_and_combine(agents):
+    proposal = run("all")
+    assert sorted(agents["calls"]) == ["all_day", "recurring", "tasks"]
+    assert (proposal.tasks, proposal.recurring_creates, proposal.all_day_creates) == \
+        (TASKS.tasks, RECURRING.recurring_creates, ALL_DAY.all_day_creates)
 
 
 def test_both_run_in_parallel(monkeypatch):
@@ -87,8 +110,8 @@ def test_both_run_in_parallel(monkeypatch):
     assert run("both").tasks == TASKS.tasks
 
 
-@pytest.mark.parametrize("route, broken", [("no", "tasks"), ("yes", "recurring"),
-                                           ("both", "tasks"), ("both", "recurring")])
+@pytest.mark.parametrize("route, broken", [("no", "tasks"), ("yes", "recurring"), ("all_day", "all_day"),
+                                           ("both", "tasks"), ("both", "recurring"), ("all", "all_day")])
 def test_an_invalid_part_fails_the_attempt(agents, route, broken):
     agents["results"][broken] = None
     assert run(route) is None
@@ -130,8 +153,9 @@ def test_characterized_request_requires_a_route():
     from pydantic import ValidationError
     with pytest.raises(ValidationError):
         CharacterizedRequest(original_prompt="p", intent="i", requires_clarification=False)
-    with pytest.raises(ValidationError):
-        characterized("sometimes")
+    for bad in ([], ["sometimes"]):
+        with pytest.raises(ValidationError):
+            CharacterizedRequest(original_prompt="p", intent="i", schedulers=bad, requires_clarification=False)
 
 
 # --- repair_displacements: moving flexible items out of the way ---------------
@@ -226,8 +250,10 @@ def test_repair_that_moves_nothing_or_fails_returns_none(repairs):
 # --- cost: model per attempt, schedule digest, revising the last proposal ----------
 
 def test_first_attempt_uses_sonnet_and_retries_use_opus():
-    assert workflow._agents(1) == (workflow.scheduler_agent_fast, workflow.recurring_scheduler_agent_fast)
-    assert workflow._agents(2) == (workflow.scheduler_agent, workflow.recurring_scheduler_agent)
+    assert workflow._agents(1) == (workflow.scheduler_agent_fast, workflow.recurring_scheduler_agent_fast,
+                                   workflow.all_day_scheduler_agent_fast)
+    assert workflow._agents(2) == (workflow.scheduler_agent, workflow.recurring_scheduler_agent,
+                                   workflow.all_day_scheduler_agent)
 
 
 def test_run_scheduler_passes_the_digest_attempt_and_each_part_of_the_previous_proposal(agents, monkeypatch):
@@ -270,37 +296,47 @@ def test_scheduler_prompts_say_what_time_it_is_and_forbid_the_past():
 from schemas.characterized_request import RequestTarget
 
 
-def with_targets(*targets, recurring="yes"):
-    return CharacterizedRequest(original_prompt="p", intent="i", recurring=recurring,
-                                requires_clarification=False, targets=list(targets))
+def with_targets(*targets, recurring="yes", **fields):
+    return CharacterizedRequest(original_prompt="p", intent="i", schedulers=ROUTES[recurring],
+                                requires_clarification=False, targets=list(targets), **fields)
 
 
-KNOWN = {"task": {41}, "series": {7}}
+KNOWN = {"task": {41}, "series": {7}, "all_day": {9}}
 
 
 def test_a_weekly_sounding_request_about_one_off_tasks_goes_to_the_task_scheduler():
     # "I don't want to work out on Wednesday": the characterizer's guess says
     # recurring, but the target is one-off task 41.
     request = with_targets(RequestTarget(kind="task", id=41, quote="work out on Wednesday"))
-    assert workflow.decide_route(request, KNOWN) == (True, False)
+    assert workflow.decide_route(request, KNOWN) == (True, False, False)
 
 
 def test_route_follows_each_kind_of_target():
     series = RequestTarget(kind="series", id=7, quote="gym on Wednesdays")
     occurrence = RequestTarget(kind="occurrence", id=7, occurrence_date=date(2027, 1, 6), quote="this Wednesday")
-    assert workflow.decide_route(with_targets(series, recurring="no"), KNOWN) == (False, True)
-    assert workflow.decide_route(with_targets(occurrence), KNOWN) == (True, False)
-    assert workflow.decide_route(with_targets(RequestTarget(kind="new_series", quote="choir weekly")), KNOWN) == (False, True)
-    assert workflow.decide_route(with_targets(RequestTarget(kind="new_task", quote="essay"), series), KNOWN) == (True, True)
+    assert workflow.decide_route(with_targets(series, recurring="no"), KNOWN) == (False, True, False)
+    assert workflow.decide_route(with_targets(occurrence), KNOWN) == (True, False, False)
+    assert workflow.decide_route(with_targets(RequestTarget(kind="new_series", quote="choir weekly")), KNOWN) == (False, True, False)
+    assert workflow.decide_route(with_targets(RequestTarget(kind="new_task", quote="essay"), series), KNOWN) == (True, True, False)
+    assert workflow.decide_route(with_targets(RequestTarget(kind="all_day", id=9, quote="my trip")), KNOWN) == (False, False, True)
+    assert workflow.decide_route(with_targets(RequestTarget(kind="new_all_day", quote="birthday")), KNOWN) == (False, False, True)
 
 
-def test_an_unmatched_or_unknown_target_lets_both_look():
-    assert workflow.decide_route(with_targets(RequestTarget(kind="task", quote="my workout")), KNOWN) == (True, True)
-    assert workflow.decide_route(with_targets(RequestTarget(kind="series", id=999, quote="x")), KNOWN) == (True, True)
+def test_an_unmatched_or_unknown_target_lets_every_scheduler_look():
+    assert workflow.decide_route(with_targets(RequestTarget(kind="task", quote="my workout")), KNOWN) == (True, True, True)
+    assert workflow.decide_route(with_targets(RequestTarget(kind="series", id=999, quote="x")), KNOWN) == (True, True, True)
+    assert workflow.decide_route(with_targets(RequestTarget(kind="all_day", id=41, quote="x")), KNOWN) == (True, True, True)
 
 
-def test_no_targets_falls_back_to_the_recurring_guess():
-    assert workflow.decide_route(with_targets(recurring="both"), KNOWN) == (True, True)
+def test_no_targets_falls_back_to_the_schedulers_guess():
+    assert workflow.decide_route(with_targets(recurring="both"), KNOWN) == (True, True, False)
+    assert workflow.decide_route(with_targets(recurring="all_day"), KNOWN) == (False, False, True)
+
+
+def test_a_drafted_all_day_item_always_runs_the_all_day_scheduler():
+    from schemas.characterized_request import CharacterizedAllDayDraft
+    draft = CharacterizedAllDayDraft(name="Trip", start_date=date(2027, 1, 7), fixed=True, category="personal")
+    assert workflow.decide_route(with_targets(recurring="no", new_all_day_tasks=[draft]), KNOWN) == (True, False, True)
 
 
 @pytest.fixture
@@ -311,8 +347,8 @@ def routed(agents, monkeypatch):
 
 
 def test_a_recurring_miss_is_handed_to_the_task_scheduler(routed):
-    routed["results"]["recurring"] = RecurringProposal(
-        unmatched_series_refs=["work out on Wednesday: no workout series; workouts are one-off tasks"])
+    routed["results"]["recurring"] = RecurringProposal(unmatched_series_refs=[UnmatchedRef(
+        text="work out on Wednesday: no workout series; workouts are one-off tasks", likely="task")])
     request = with_targets(RequestTarget(kind="series", id=7, quote="work out on Wednesday"))
 
     proposal = run_with(request)
@@ -326,8 +362,37 @@ def test_a_task_scheduler_that_changes_nothing_hands_over_to_the_recurring_one(r
     routed["results"]["tasks"] = TaskProposal()
     request = with_targets(RequestTarget(kind="task", id=41, quote="gym"), recurring="no")
     proposal = run_with(request)
-    assert routed["calls"] == ["tasks", "recurring"]
+    assert routed["calls"] == ["tasks", "recurring", "all_day"]
     assert proposal.recurring_creates == RECURRING.recurring_creates
+    assert proposal.all_day_creates == ALL_DAY.all_day_creates
+
+
+def test_a_miss_of_unknown_kind_goes_to_every_scheduler_that_did_not_run(routed):
+    # A plain string is an UnmatchedRef of unknown kind.
+    routed["results"]["tasks"] = TaskProposal(tasks=TASKS.tasks, unmatched_task_refs=["the Boston thing"])
+    run_with(with_targets(RequestTarget(kind="task", id=41, quote="gym"), recurring="no"))
+    assert routed["calls"] == ["tasks", "recurring", "all_day"]
+    assert any("the Boston thing" in line for line in routed["kwargs"]["all_day"]["feedback"])
+
+
+def test_an_all_day_miss_goes_to_the_all_day_scheduler_only(routed):
+    routed["results"]["tasks"] = TaskProposal(tasks=TASKS.tasks, unmatched_task_refs=[
+        UnmatchedRef(text="trip Thursday to Sunday: no time of day", likely="all_day")])
+    run_with(with_targets(RequestTarget(kind="task", id=41, quote="gym"), recurring="no"))
+    assert routed["calls"] == ["tasks", "all_day"]
+
+
+def test_a_miss_for_a_scheduler_that_already_ran_is_not_repeated(routed):
+    routed["results"]["tasks"] = TaskProposal(tasks=TASKS.tasks, unmatched_task_refs=[
+        UnmatchedRef(text="choir", likely="series")])
+    run_with(with_targets(RequestTarget(kind="task", id=41, quote="gym"), RequestTarget(kind="series", id=7, quote="choir")))
+    assert sorted(routed["calls"]) == ["recurring", "tasks"]
+
+
+def test_an_invalid_hand_over_fails_the_attempt(routed):
+    routed["results"]["tasks"] = TaskProposal()
+    routed["results"]["all_day"] = None
+    assert run_with(with_targets(RequestTarget(kind="task", id=41, quote="gym"), recurring="no")) is None
 
 
 def test_no_hand_over_when_the_scheduler_did_its_part(routed):
@@ -341,7 +406,7 @@ def run_with(request):
 
 def test_put_something_there_goes_to_the_task_scheduler_only():
     request = with_targets(RequestTarget(kind="task", id=None, choose_existing=True, quote="put something there"))
-    assert workflow.decide_route(request, KNOWN) == (True, False)
+    assert workflow.decide_route(request, KNOWN) == (True, False, False)
 
 
 def test_the_task_prompt_says_to_move_an_existing_task_for_choose_existing(monkeypatch):
@@ -354,3 +419,26 @@ def test_the_task_prompt_says_to_move_an_existing_task_for_choose_existing(monke
     monkeypatch.setattr(workflow, "_invoke", invoke)
     asyncio.run(workflow.run_task_scheduler(1, characterized("no"), "profile", [], "UTC"))
     assert "choose_existing" in seen["prompt"] and "Never create a placeholder task" in seen["prompt"]
+
+
+def test_the_all_day_scheduler_is_told_today_and_the_timezone(monkeypatch):
+    seen = {}
+
+    async def invoke(agent, prompt, user_id, tz_name):
+        seen["agent"], seen["prompt"] = agent, prompt
+        return ALL_DAY
+
+    monkeypatch.setattr(workflow, "_invoke", invoke)
+    asyncio.run(workflow.run_all_day_scheduler(1, characterized("all_day"), "profile", [], "Asia/Tokyo"))
+
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("Asia/Tokyo")).date()
+    assert seen["agent"] is workflow.all_day_scheduler_agent_fast
+    assert f"{today.strftime('%A')} {today.isoformat()}" in seen["prompt"]
+    assert "unmatched_all_day_refs" in seen["prompt"]
+
+
+def test_unmatched_refs_accept_plain_strings():
+    proposal = TaskProposal(unmatched_task_refs=["gym on Wednesday"])
+    assert proposal.unmatched_task_refs == [UnmatchedRef(text="gym on Wednesday", likely="unknown")]
+    assert str(proposal.unmatched_task_refs[0]) == "gym on Wednesday"

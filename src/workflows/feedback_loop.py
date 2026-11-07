@@ -2,10 +2,11 @@ import logging
 
 import data.profile as profile_data
 from data import get_db
-from error import Missing, PlanningFailed
-from schemas.characterized_request import CharacterizedRequest
+from error import Answered, ClarificationNeeded, Missing, PlanningFailed
+from schemas.characterized_request import Clarification, ClarificationOption, CharacterizedRequest
 from schemas.review import ReviewResult
 from schemas.schedule import ScheduleProposal
+from workflows.answering_workflow import run_answerer
 from workflows.characterizing_workflow import run_characterizer
 from workflows.reviewing_workflow import run_reviewer
 from workflows.scheduling_workflow import asks_for_changes, repair_displacements, run_scheduler
@@ -31,6 +32,40 @@ def _failure_message(conflicts: list[str]) -> str:
     return "K. couldn't make a plan that fits your schedule. Try rephrasing or giving a time."
 
 
+# --- asking the user, rarely -------------------------------------------------------
+
+# The kinds of question K. actually asks; anything else is planned with the
+# characterizer's best assumption.
+ASKED_KINDS = {"missing_time", "which_item", "series_or_once"}
+
+
+
+def should_ask(characterized: CharacterizedRequest, *, attempt: int, allow: bool, is_answer: bool) -> Clarification | None:
+    """The question to ask the user, or None to plan without asking.
+
+    Only on the first attempt, only when the client can show a question
+    (``allow``), never about an answer to an earlier question, and only for
+    the kinds in ``ASKED_KINDS``: the prompt asks the characterizer to be
+    sparing, and this keeps an eager one from asking about everything. A
+    missing time is answered by typing it ("2pm", "all day"): no options.
+    """
+    question = characterized.clarification
+    if question is None or not question.question.strip():
+        return None
+    if attempt != 1 or not allow or is_answer:
+        logger.info("Clarification suppressed (attempt %s, allowed %s, answer %s): %s",
+                    attempt, allow, is_answer, question.question)
+        return None
+    if question.kind not in ASKED_KINDS:
+        logger.info("Clarification of kind %r not asked: %s", question.kind, question.question)
+        return None
+    if question.kind == "missing_time":
+        question = question.model_copy(update={"options": [], "allow_free_text": True})
+    else:
+        question = question.model_copy(update={"options": question.options[:3]})
+    return question
+
+
 async def generate_schedule(
     *,
     user_id: int,
@@ -38,12 +73,17 @@ async def generate_schedule(
     timezone: str | None = None,
     validate_proposal,
     on_status=None,
+    on_understood=None,
+    allow_clarification: bool = False,
+    follow_up=None,
+    channel: str = "text",
 ) -> ScheduleProposal:
     """
     Run characterizer -> scheduler(s) -> reviewer.
 
-    The characterizer's ``recurring`` field decides which schedulers run:
-    the task scheduler, the recurring scheduler, or both in parallel.
+    The request's targets (or, without targets, the characterizer's
+    ``schedulers`` guess) decide which schedulers run: any of the task,
+    recurring and all-day schedulers, in parallel.
 
     Every attempt re-runs the characterizer with the accumulated feedback,
     so a rejected proposal is reinterpreted from scratch instead of being
@@ -64,6 +104,16 @@ async def generate_schedule(
     ``timezone`` is the user's zone. Every agent is told it and every
     agent call carries it in its context, so the tools plan in the user's
     own hours rather than in UTC.
+
+    After the first characterization, ``on_understood(summary)`` is told
+    what K. understood. If the request can't be planned faithfully without
+    the user's answer (``should_ask``), ``ClarificationNeeded`` is raised
+    before any scheduler runs, and nothing is saved. ``follow_up`` is the
+    user's answer to such a question; K. never asks about an answer.
+
+    For a spoken request (``channel="voice"``), a question about the
+    schedule is answered and the end of a conversation acknowledged, by
+    raising ``Answered``: nothing is planned. Typed requests always plan.
     """
 
     tz_name = timezone or "UTC"
@@ -100,7 +150,9 @@ async def generate_schedule(
         if on_status:
             await on_status("characterizing")
 
-        characterized = await run_characterizer(tz_name = tz_name, feedback = feedback, user_id = user_id, user_prompt = user_prompt)
+        characterized = await run_characterizer(tz_name = tz_name, feedback = feedback, user_id = user_id,
+                                                user_prompt = user_prompt, follow_up = follow_up,
+                                                channel = channel)
         if not isinstance(characterized, CharacterizedRequest):
             feedback = [
                 *feedback,
@@ -110,11 +162,29 @@ async def generate_schedule(
             ]
             continue
 
+        # 1a. Spoken: a question is answered, "that's all" ends it.
+        if channel == "voice" and attempt == 1 and characterized.request_type == "dismiss":
+            raise Answered("Okay. Talk soon.", kind="dismiss")
+        if channel == "voice" and attempt == 1 and characterized.request_type == "question":
+            if on_status:
+                await on_status("answering")
+            raise Answered(await run_answerer(user_id, tz_name, characterized, user_prompt))
+
+        # 1b. Ask the user, if the request can't be planned without them.
+        question = should_ask(characterized, attempt=attempt, allow=allow_clarification,
+                              is_answer=follow_up is not None)
+        if question is not None:
+            logger.info("Asking user %s: %s (%s)", user_id, question.question, question.kind)
+            raise ClarificationNeeded(question, follow_up.original_prompt if follow_up else user_prompt)
+
+        if attempt == 1 and on_understood and characterized.summary.strip():
+            await on_understood(characterized.summary.strip())
+
         if on_status:
             await on_status("scheduling")
         # 2. Ask the scheduler(s) to propose changes, using the stored
-        #    profile. characterized.recurring picks the task scheduler, the
-        #    recurring scheduler, or both in parallel; see
+        #    profile. The request's targets pick the task, recurring and
+        #    all-day schedulers that run, in parallel; see
         #    workflows.scheduling_workflow.
         proposal = await run_scheduler(user_id, characterized, profile, feedback, tz_name,
                                        attempt=attempt, previous=previous)
@@ -125,7 +195,8 @@ async def generate_schedule(
                 f"Attempt {attempt}: a scheduler did not return a valid "
                 "proposal. Return structured output matching the schema: a "
                 "TaskProposal from the task scheduler, a RecurringProposal "
-                "from the recurring scheduler.",
+                "from the recurring scheduler, an AllDayProposal from the "
+                "all-day scheduler.",
             ]
             continue
 
@@ -141,11 +212,13 @@ async def generate_schedule(
         if asks_for_changes(characterized) and proposal.changes_nothing():
             named = [f'{t.kind} {t.id if t.id is not None else "(unmatched)"}: "{t.quote}"'
                      for t in characterized.targets]
-            unmatched = [*proposal.unmatched_task_refs, *proposal.unmatched_series_refs]
+            unmatched = [str(ref) for ref in (*proposal.unmatched_task_refs, *proposal.unmatched_series_refs,
+                                              *proposal.unmatched_all_day_refs)]
             feedback = [
                 *feedback,
                 f"Attempt {attempt} changed nothing, but the request asks for changes:",
                 *(named or [f"{len(characterized.new_tasks)} new task(s), "
+                            f"{len(characterized.new_all_day_tasks)} new all-day item(s), "
                             f"{len(characterized.task_updates)} update(s)"]),
                 *(["Schedulers could not match: " + "; ".join(unmatched)] if unmatched else []),
                 "Match each part of the request to the right item in the user's schedule and change it.",

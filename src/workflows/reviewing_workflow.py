@@ -9,6 +9,7 @@ review; the digest is a few thousand.
 
 from datetime import date, datetime, timedelta
 
+import data.all_day as all_day_data
 import data.recurring as recurring_data
 import data.task as task_data
 from agents.reviewer import reviewer_agent
@@ -38,10 +39,13 @@ def _weekdays(day_of_week: int, start: date, end: date, first: date | None = Non
     return days
 
 
-def affected_days(proposal: ScheduleProposal, stored: dict, rules: dict, tz, today: date) -> list[date]:
+def affected_days(proposal: ScheduleProposal, stored: dict, rules: dict, tz, today: date,
+                  all_day: dict | None = None) -> list[date]:
     """The local days the proposal touches, one day either side, earliest
-    first and at most ``MAX_DAYS``. ``stored`` maps task id to Task and
-    ``rules`` recurring task id to RecurringTask."""
+    first and at most ``MAX_DAYS``. ``stored`` maps task id to Task,
+    ``rules`` recurring task id to RecurringTask and ``all_day`` all-day
+    id to AllDayTask. An all-day item touches its first and last days."""
+    all_day = all_day or {}
     horizon = today + SERIES_HORIZON
     touched: set[date] = set()
 
@@ -75,6 +79,17 @@ def affected_days(proposal: ScheduleProposal, stored: dict, rules: dict, tz, tod
         if rule is not None:
             touched.update(_weekdays(rule.day_of_week, today, horizon, rule.start_date, rule.end_date))
 
+    for create in proposal.all_day_creates:
+        touched.update({create.start_date, create.end_date})
+    for update in proposal.all_day_updates:
+        touched.update(day for day in (update.start_date, update.end_date) if day is not None)
+        if update.id in all_day:
+            touched.update({all_day[update.id].start_date, all_day[update.id].end_date})
+    for delete in proposal.all_day_deletes:
+        if delete.all_day_task_id in all_day:
+            item = all_day[delete.all_day_task_id]
+            touched.update({item.start_date, item.end_date})
+
     days = {day + timedelta(days=offset) for day in touched for offset in (-1, 0, 1)}
     return sorted(days)[:MAX_DAYS]
 
@@ -94,6 +109,10 @@ def _markers(proposal: ScheduleProposal) -> dict:
         marks[("series", update.id)] = "series changed by proposal"
     for delete in proposal.recurring_deletes:
         marks[("series", delete.recurring_task_id)] = "series ended by proposal"
+    for update in proposal.all_day_updates:
+        marks[("all_day", update.id)] = "changed by proposal"
+    for delete in proposal.all_day_deletes:
+        marks[("all_day", delete.all_day_task_id)] = "deleted by proposal"
     return marks
 
 
@@ -107,7 +126,8 @@ def build_digest(user_id: int, tz_name: str, proposal: ScheduleProposal) -> str:
     try:
         stored = {task.id: task for task in task_data.get_all(conn, user_id)}
         rules = {rule.id: rule for rule in recurring_data.get_all(conn, user_id)}
-        days = affected_days(proposal, stored, rules, tz, today)
+        all_day = {item.id: item for item in all_day_data.get_all(conn, user_id)}
+        days = affected_days(proposal, stored, rules, tz, today, all_day)
         if not days:
             return "(The proposal touches no days.)"
         return render(conn, user_id, tz, days, _markers(proposal))

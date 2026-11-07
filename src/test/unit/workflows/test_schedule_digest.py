@@ -34,4 +34,27 @@ def test_inventory_lists_series_and_one_off_tasks_with_their_ids(user, make_task
 
     assert f'series {choir.id} "Choir" every Tuesday 19:00-21:00 (fixed, personal)' in text
     assert f'task {gym.id} "Gym"' in text
-    assert known == {"task": {gym.id}, "series": {choir.id}}
+    assert known == {"task": {gym.id}, "series": {choir.id}, "all_day": set()}
+
+
+def test_all_day_items_are_listed_first_on_every_day_they_cover_and_in_the_inventory(conn, user):
+    import data.all_day as all_day_data
+    from model.all_day import AllDayTaskCreate
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    import workflows.schedule_digest as digest
+
+    today = _dt.now(_tz.utc).date()
+    with conn:
+        [trip] = all_day_data.create(conn, [AllDayTaskCreate(
+            name="Boston", start_date=today + _td(days=1), end_date=today + _td(days=2),
+            category="personal", fixed=True)], user.user_id)
+
+    text = digest.upcoming(user.user_id, "UTC", 4)
+    lines = text.splitlines()
+    covered = [i for i, line in enumerate(lines) if f'all_day {trip.id} "Boston"' in line]
+    assert len(covered) == 2
+    assert all(lines[i - 1][0] != " " for i in covered)  # first under its day heading
+
+    listed, known = digest.inventory(user.user_id, "UTC")
+    assert f'all_day {trip.id} "Boston"' in listed
+    assert known["all_day"] == {trip.id}

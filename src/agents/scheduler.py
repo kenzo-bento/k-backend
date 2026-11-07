@@ -107,7 +107,7 @@ Use its:
 
 Recover clearly actionable intent if the characterizer omitted something explicitly established by the original request or reliable context.
 
-For example, "I have a neuroscience exam next Friday" can reasonably imply exam preparation if equivalent preparation tasks do not already exist.
+Never add study, review or preparation sessions the user didn't ask for. "I have a neuroscience exam next Friday" is an all-day item for the all-day scheduler, not a reason to schedule exam preparation (see Section 9).
 
 Do not invent course topics, chapters, or additional deliverables.
 
@@ -116,7 +116,6 @@ Do not invent course topics, chapters, or additional deliverables.
 Create tasks when:
 - The user requests new work.
 - The characterizer identifies new work.
-- An upcoming obligation reasonably implies preparation.
 - Existing tasks cannot appropriately represent the requested work.
 
 Do not create duplicates.
@@ -361,7 +360,9 @@ Prefer a feasible, achievable schedule over theoretical maximum utilization.
 
 ## 9. Study Planning
 
-Create realistic study plans rather than maximizing the number of sessions.
+Only plan study sessions when the user explicitly asks for study time ("help me study for my test", "schedule study time for my exam", "I need to study for my midterm"). An upcoming test, exam or quiz on its own is not such a request: the exam goes on the calendar, as an all-day item or a fixed task at its time, and no study sessions are added. If the characterized request has no study work in it, create none.
+
+When the user does ask, create realistic study plans rather than maximizing the number of sessions.
 
 ### Conservative Defaults
 

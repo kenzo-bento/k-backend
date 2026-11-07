@@ -156,10 +156,14 @@ def prompt_result(monkeypatch):
             recorder.conn = FakeConn()
             return recorder.conn
 
-        async def create(conn, prompt, user_id, timezone, on_status=None):
+        async def create(conn, prompt, user_id, timezone, on_status=None, on_understood=None):
             recorder.call = (prompt.input, user_id, timezone)
+            recorder.prompt = prompt
             for stage in stages:
-                await on_status(stage)
+                if stage.startswith("understood:"):
+                    await on_understood(stage.split(":", 1)[1])
+                else:
+                    await on_status(stage)
             if isinstance(result, BaseException):
                 raise result
             return result
@@ -195,7 +199,9 @@ def test_prompt_streams_status_then_the_tasks(client_for, prompt_result, sse_eve
     assert events[-1][1]["removed"] == [{
         "kind": "task", "name": "Dentist", "category": "personal", "day_of_week": None,
         "start_time": START.isoformat(), "end_time": (START + timedelta(hours=1)).isoformat(),
+        "start_date": None, "end_date": None,
     }]
+    assert events[-1][1]["all_day"] == []
     assert recorder.call == ("plan my week", 1, "Europe/London")
     assert recorder.conn.closed
 
@@ -236,3 +242,48 @@ def test_prompt_requires_auth(client_for):
 
 def test_prompt_validates_input_before_streaming(client_for):
     assert client_for(web_prompt.router).post("/prompt", json={}).status_code == 422
+
+
+
+def test_prompt_streams_understood_then_a_question(client_for, prompt_result, sse_events):
+    from error import ClarificationNeeded
+    from schemas.characterized_request import Clarification, ClarificationOption
+
+    question = Clarification(kind="missing_time", question="What time is your meeting on Thursday?",
+                             options=[ClarificationOption(label="All day", answer="It's an all-day event.")])
+    recorder = prompt_result(ClarificationNeeded(question, "I have a meeting on Thursday"),
+                             stages=["characterizing", "understood:Adding a meeting on Thursday."])
+
+    client = client_for(web_prompt.router)
+    response = client.post("/prompt", json={"input": "I have a meeting on Thursday", "allow_clarification": True})
+    events = sse_events(response)
+
+    assert events == [
+        ("status", {"stage": "characterizing"}),
+        ("understood", {"summary": "Adding a meeting on Thursday."}),
+        ("clarify", {"kind": "missing_time", "question": "What time is your meeting on Thursday?",
+                     "options": [{"label": "All day", "answer": "It's an all-day event."}],
+                     "allow_free_text": True, "original_prompt": "I have a meeting on Thursday"}),
+    ]
+    assert recorder.prompt.allow_clarification is True
+
+
+def test_prompt_accepts_a_follow_up_and_defaults_to_no_questions(client_for, prompt_result, sse_events):
+    recorder = prompt_result(prompt_service.PromptResult())
+    client = client_for(web_prompt.router)
+
+    sse_events(client.post("/prompt", json={"input": "x"}))
+    assert recorder.prompt.allow_clarification is False and recorder.prompt.follow_up is None
+
+    sse_events(client.post("/prompt", json={"input": "2pm", "allow_clarification": True, "follow_up": {
+        "original_prompt": "I have a meeting on Thursday", "question": "What time?", "answer": "2pm"}}))
+    assert recorder.prompt.follow_up.original_prompt == "I have a meeting on Thursday"
+
+
+def test_a_spoken_answer_streams_as_an_answer_event(client_for, prompt_result, sse_events):
+    from error import Answered
+    recorder = prompt_result(Answered("You're free Friday afternoon."), stages=["characterizing"])
+    events = sse_events(client_for(web_prompt.router).post(
+        "/prompt", json={"input": "am I free friday afternoon", "channel": "voice", "allow_clarification": True}))
+    assert events[-1] == ("answer", {"kind": "answer", "speech": "You're free Friday afternoon."})
+    assert recorder.prompt.channel == "voice"

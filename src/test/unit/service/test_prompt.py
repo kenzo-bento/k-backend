@@ -325,3 +325,54 @@ def test_a_rule_that_does_not_fit_is_skipped(conn, user, propose):
 def test_remembering_without_a_profile_does_nothing(conn, user, propose):
     propose(ScheduleProposal(remember=["No workouts on Wednesdays."]))
     assert run(conn, user).remembered == []
+
+
+# --- all-day items ------------------------------------------------------------
+
+import data.all_day as all_day_data
+from model.all_day import AllDayTaskCreate, InternalAllDayTaskDelete, InternalAllDayTaskUpdate
+
+
+def test_applies_all_day_creates_updates_and_deletes(conn, user, propose):
+    day = date(2027, 3, 6)
+    with conn:
+        keep, drop = all_day_data.create(conn, [
+            AllDayTaskCreate(name="Trip", start_date=day, category="personal"),
+            AllDayTaskCreate(name="Party", start_date=day, category="personal"),
+        ], user.user_id)
+    propose(ScheduleProposal(
+        all_day_creates=[AllDayTaskCreate(name="Birthday", start_date=day, category="personal", fixed=True)],
+        all_day_updates=[InternalAllDayTaskUpdate(id=keep.id, end_date=day + timedelta(days=2),
+                                                  user_requested=True, source_text="ignored by the writer")],
+        all_day_deletes=[InternalAllDayTaskDelete(all_day_task_id=drop.id)],
+    ))
+
+    result = run(conn, user)
+
+    assert [t.name for t in result.all_day_created] == ["Birthday"]
+    assert [(t.id, t.end_date) for t in result.all_day_updated] == [(keep.id, day + timedelta(days=2))]
+    assert [(r.kind, r.name, r.start_date, r.end_date) for r in result.removed] == [("all_day", "Party", day, day)]
+    assert sorted(t.name for t in all_day_data.get_all(conn, user.user_id)) == ["Birthday", "Trip"]
+
+
+def test_a_failing_all_day_change_rolls_back_the_whole_proposal(conn, user, propose, now):
+    propose(ScheduleProposal(
+        tasks=[new_task(now, "Study", 20)],
+        all_day_updates=[InternalAllDayTaskUpdate(id=999_999, name="x")],
+    ))
+    with pytest.raises(Missing):
+        run(conn, user)
+    assert task_data.get_all(conn, user.user_id) == []
+
+
+def test_an_answer_is_checked_against_the_original_words_and_the_answer(conn, user, propose):
+    from model.prompt import FollowUp
+    calls = propose(ScheduleProposal())
+    prompt = Prompt(input="2pm", allow_clarification=True, follow_up=FollowUp(
+        original_prompt="I have a meeting on Thursday", question="What time?", answer="2pm"))
+
+    asyncio.run(prompt_service.create(conn, prompt, user.user_id, "UTC"))
+
+    [call] = calls
+    assert call["user_prompt"] == "I have a meeting on Thursday\n2pm"
+    assert call["allow_clarification"] is True and call["follow_up"] == prompt.follow_up

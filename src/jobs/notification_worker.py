@@ -52,7 +52,7 @@ def backoff(attempt: int) -> timedelta:
 
 
 def _message(delivery: queue.Delivery, payload: dict) -> PushMessage:
-    data = {key: payload.get(key) for key in ("url", "reminder_key", "task_id", "recurring_task_id", "occurrence_date")}
+    data = {key: payload.get(key) for key in ("url", "reminder_key", "task_id", "recurring_task_id", "occurrence_date", "all_day_task_id")}
     data["delivery_id"] = delivery.id
     return PushMessage(
         title=payload["title"],

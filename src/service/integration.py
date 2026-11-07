@@ -925,12 +925,14 @@ def _clear_sync_state(conn: Connection, user_id: int) -> None:
             # Credentials already dead; the channel expires on its own.
             pass
 
+    import data.all_day_google as all_day_links
     import data.recurring_google as recurring_google
 
     with conn:
         watch_channels.delete(conn, user_id)
         mapping.delete_all(conn, user_id)
         recurring_google.delete_all(conn, user_id)
+        all_day_links.delete_all(conn, user_id)
         google_data.set_sync_token(conn, user_id, None)
 
 
@@ -1197,7 +1199,11 @@ def _reconcile_event(
         return "pushed"
 
     if times is None or times[1] <= times[0]:
-        # Became all-day (or invalid) in Google; nothing a task can hold.
+        # Became all-day in Google: the task becomes an all-day task linked
+        # to the same event. Anything else invalid is left alone.
+        import service.all_day_google as all_day_google
+        if times is None and all_day_google.to_all_day(conn, user_id, task, event, event_updated):
+            return "converted"
         return "skipped"
 
     start, end = times
@@ -1456,12 +1462,16 @@ def sync_google_changes(conn: Connection, user_id: int) -> dict[str, int]:
 
             events, next_token = _list_changes(service, calendar_id, None)
 
-        outcomes = Counter(
-            _reconcile_recurring_event(conn, service, calendar_id, user_id, event)
-            if _is_recurring_event(conn, user_id, event)
-            else _reconcile_event(conn, service, calendar_id, user_id, event)
-            for event in events
-        )
+        import service.all_day_google as all_day_google
+
+        def reconcile(event: dict) -> str:
+            if _is_recurring_event(conn, user_id, event):
+                return _reconcile_recurring_event(conn, service, calendar_id, user_id, event)
+            if all_day_google.handles(conn, user_id, event):
+                return all_day_google.reconcile(conn, service, calendar_id, user_id, event)
+            return _reconcile_event(conn, service, calendar_id, user_id, event)
+
+        outcomes = Counter(reconcile(event) for event in events)
 
         with conn:
             google_data.set_sync_token(conn, user_id, next_token)

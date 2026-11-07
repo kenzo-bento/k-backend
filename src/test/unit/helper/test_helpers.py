@@ -25,5 +25,5 @@ def test_utc_offset_label():
 
 
 def test_to_json_handles_models_and_datetimes():
-    assert json.loads(to_json(Prompt(input="hi"))) == {"input": "hi"}
+    assert json.loads(to_json(Prompt(input="hi"))) == {"input": "hi", "allow_clarification": False, "follow_up": None, "channel": "text"}
     assert json.loads(to_json({"at": datetime(2027, 1, 1)})) == {"at": "2027-01-01 00:00:00"}

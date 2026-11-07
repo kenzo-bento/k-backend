@@ -1,10 +1,12 @@
 """Run the scheduler or schedulers a characterized request needs.
 
-Individual tasks and recurring series have separate agents. The
-characterizer's ``recurring`` field picks them: ``"no"`` runs only the task
-scheduler, ``"yes"`` only the recurring scheduler, and ``"both"`` runs the
-two in parallel. Their parts are combined into one ScheduleProposal, so the
-validator, the reviewer and the writer see a single proposal either way.
+Individual timed tasks, weekly recurring series and all-day items have
+separate agents. The request's targets pick them (``decide_route``), with
+the characterizer's ``schedulers`` guess as the fallback when there are
+none; the chosen ones run in parallel. Their parts are combined into one
+ScheduleProposal, so the validator, the reviewer and the writer see a
+single proposal either way. A part a scheduler couldn't match is handed
+to the scheduler it likely belongs to (``_handoffs``).
 
 Cost: attempt 1 runs the Sonnet schedulers and retries the Opus ones; both
 get the next seven days of the schedule in their prompt instead of
@@ -23,12 +25,13 @@ import asyncio
 import logging
 from datetime import datetime
 
+from agents.all_day_scheduler import all_day_scheduler_agent, all_day_scheduler_agent_fast
 from agents.recurring_scheduler import recurring_scheduler_agent, recurring_scheduler_agent_fast
 from agents.scheduler import scheduler_agent, scheduler_agent_fast
 from helper.json import to_json
 from helper.time import describe_now, resolve_timezone
 from schemas.characterized_request import CharacterizedRequest
-from schemas.schedule import RecurringProposal, ScheduleProposal, TaskProposal, changes_nothing
+from schemas.schedule import AllDayProposal, RecurringProposal, ScheduleProposal, TaskProposal, changes_nothing
 from validation.schedule import Displaced
 from workflows.schedule_digest import inventory, upcoming
 
@@ -39,11 +42,11 @@ logger = logging.getLogger(__name__)
 
 
 def _agents(attempt: int):
-    """(task scheduler, recurring scheduler) for an attempt: Sonnet first,
+    """(task, recurring, all-day scheduler) for an attempt: Sonnet first,
     Opus once an attempt has failed."""
     if attempt <= 1:
-        return scheduler_agent_fast, recurring_scheduler_agent_fast
-    return scheduler_agent, recurring_scheduler_agent
+        return scheduler_agent_fast, recurring_scheduler_agent_fast, all_day_scheduler_agent_fast
+    return scheduler_agent, recurring_scheduler_agent, all_day_scheduler_agent
 
 
 def _shared_context(characterized, profile_summary, feedback, digest=None, previous=None,
@@ -112,12 +115,16 @@ async def run_task_scheduler(user_id, characterized, profile_summary, feedback, 
 
     Recurring series are handled by a separate recurring scheduler: do not
     create tasks for series this request sets up, and do not schedule other
-    work at the times it gives for them.
+    work at the times it gives for them. All-day items (a birthday, a trip,
+    a conference day: dates with no time of day) are handled by a separate
+    all-day scheduler: do not create timed tasks for them. They don't block
+    time.
 
     If part of the request refers to something that is not an individual
-    task or occurrence (a whole weekly series, say), don't guess: put it in
-    unmatched_task_refs, in the user's words with why, and the application
-    passes it to the recurring scheduler.
+    task or occurrence (a whole weekly series or an all-day item, say),
+    don't guess: put it in unmatched_task_refs, in the user's words with
+    why and which scheduler it likely belongs to, and the application
+    passes it there.
 
     A target with choose_existing ("put something there", "fit a task in")
     means one of the user's existing flexible tasks, not a new one: pick the
@@ -152,78 +159,178 @@ async def run_recurring_scheduler(user_id, characterized, profile_summary, feedb
     recurring task id from it. Never invent ids.
 
     Individual tasks, including single occurrences of a series, are handled
-    by a separate task scheduler: do not propose them.
+    by a separate task scheduler, and all-day items by an all-day
+    scheduler: do not propose them.
 
     If part of the request refers to something that is not a weekly series
-    (one-off tasks that happen to fall on the same weekday, say), don't
-    guess: put it in unmatched_series_refs, in the user's words with why,
-    and the application passes it to the task scheduler.
+    (one-off tasks that happen to fall on the same weekday, or an all-day
+    item, say), don't guess: put it in unmatched_series_refs, in the user's
+    words with why and which scheduler it likely belongs to, and the
+    application passes it there.
 
     Do not modify the database. Return only the proposal.
     """
     return await _invoke(_agents(attempt)[1], prompt, user_id, tz_name)
 
 
+async def run_all_day_scheduler(user_id, characterized, profile_summary, feedback, tz_name, *,
+                                attempt=1, digest=None, previous=None):
+    """Ask the all-day scheduler for its AllDayProposal (or whatever it returned)."""
+    today = datetime.now(resolve_timezone(tz_name)).date()
+    prompt = _shared_context(characterized, profile_summary, feedback, digest, previous, tz_name) + f"""
+    Today is {today.strftime("%A")} {today.isoformat()} in the user's
+    timezone, {tz_name}. All dates are local dates there; no all-day item
+    may end before today.
+
+    Propose the required changes to all-day items: things that belong to a
+    whole day or a run of days, with no time of day. They never block time.
+
+    Return an AllDayProposal containing:
+    - all_day_creates: new AllDayTaskCreate items (end_date inclusive)
+    - all_day_updates: InternalAllDayTaskUpdate objects for existing items
+    - all_day_deletes: InternalAllDayTaskDelete objects for items to remove
+    Every update and delete must use a real all-day id (all_day <id> in the
+    schedule, or from get_all_day_tasks). Never invent ids. A fixed item's
+    dates change, or it is removed, only when the user asked: set
+    user_requested and quote their exact words in source_text.
+
+    Timed tasks and weekly series are handled by separate schedulers: do
+    not propose them. If part of the request is not an all-day item (it has
+    a time of day, a duration to schedule, or repeats weekly), put it in
+    unmatched_all_day_refs, in the user's words with why and which
+    scheduler it likely belongs to, and the application passes it there.
+
+    Do not modify the database. Return only the proposal.
+    """
+    return await _invoke(_agents(attempt)[2], prompt, user_id, tz_name)
+
+
 # --- which scheduler handles what -----------------------------------------------
 
-TASK_KINDS = {"task", "occurrence", "new_task"}
-SERIES_KINDS = {"series", "new_series"}
+# The schedulers, in the order decide_route reports them.
+SCHEDULERS = ("task", "recurring", "all_day")
+PARTS = {"task": TaskProposal, "recurring": RecurringProposal, "all_day": AllDayProposal}
+UNMATCHED = {"task": "unmatched_task_refs", "recurring": "unmatched_series_refs",
+             "all_day": "unmatched_all_day_refs"}
+# UnmatchedRef.likely -> scheduler.
+LIKELY = {"task": "task", "series": "recurring", "all_day": "all_day"}
+LABELS = {"task": "task", "recurring": "recurring", "all_day": "all-day"}
+
+
+def _runner(name: str):
+    """The function that runs scheduler ``name``, looked up when called."""
+    return {"task": run_task_scheduler, "recurring": run_recurring_scheduler,
+            "all_day": run_all_day_scheduler}[name]
 
 
 def asks_for_changes(characterized: CharacterizedRequest) -> bool:
     """Whether the request names anything to create or change."""
-    return bool(characterized.targets or characterized.new_tasks or characterized.task_updates)
+    return bool(characterized.targets or characterized.new_tasks or characterized.task_updates
+                or characterized.new_all_day_tasks)
 
 
-def decide_route(characterized: CharacterizedRequest, known: dict[str, set[int]]) -> tuple[bool, bool]:
-    """(run the task scheduler, run the recurring scheduler).
+def decide_route(characterized: CharacterizedRequest, known: dict[str, set[int]]) -> tuple[bool, bool, bool]:
+    """(run the task scheduler, run the recurring scheduler, run the all-day scheduler).
 
     Decided from the request's targets, checked against the ids the user
     actually has (``known``, from schedule_digest.inventory), rather than
     from how the request sounds: "no workouts on Wednesday" about one-off
     tasks goes to the task scheduler even though it sounds weekly. A target
-    whose id is missing or not the user's could be either kind, so both
-    run. With no targets, the characterizer's ``recurring`` guess decides.
+    whose id is missing or not the user's could be any kind, so all run.
+    With no targets, the characterizer's ``schedulers`` guess decides. Any
+    new all-day item the characterizer drafted runs the all-day scheduler.
     """
+    all_day = bool(characterized.new_all_day_tasks)
     if not characterized.targets:
-        route = characterized.recurring
-        return route in ("no", "both"), route in ("yes", "both")
+        chosen = set(characterized.schedulers)
+        return "task" in chosen, "recurring" in chosen, all_day or "all_day" in chosen
 
     tasks = recurring = False
     for target in characterized.targets:
-        if target.kind in ("new_task", "new_series"):
+        if target.kind in ("new_task", "new_series", "new_all_day"):
             tasks |= target.kind == "new_task"
             recurring |= target.kind == "new_series"
+            all_day |= target.kind == "new_all_day"
             continue
         if target.kind == "task" and target.id is None and target.choose_existing:
             # "Put something there": the task scheduler picks which task.
             tasks = True
             continue
-        listed = known["series"] if target.kind in ("series", "occurrence") else known["task"]
+        if target.kind in ("series", "occurrence"):
+            listed = known.get("series", set())
+        elif target.kind == "all_day":
+            listed = known.get("all_day", set())
+        else:
+            listed = known.get("task", set())
         if target.id is None or target.id not in listed:
-            # Unresolved: let both look.
-            tasks = recurring = True
+            # Unresolved: let every scheduler look.
+            tasks = recurring = all_day = True
         elif target.kind == "series":
             recurring = True
+        elif target.kind == "all_day":
+            all_day = True
         else:
             tasks = True
-    return tasks, recurring
+    return tasks, recurring, all_day
 
 
-def _rerouted(feedback, refs: list[str], other: str) -> list[str]:
+def _handoffs(results: dict, wants_changes: bool) -> dict[str, tuple[list[str], list[str]]]:
+    """Schedulers that didn't run but should see part of the request:
+    ``{name: (refs, senders)}``.
+
+    A part a scheduler couldn't match goes to the scheduler its ``likely``
+    names, if that one hasn't run; a part of unknown kind goes to every
+    scheduler that hasn't. When the request asks for changes, nothing that
+    ran changed anything, and no part was handed on, every scheduler that
+    hasn't run gets the request.
+    """
+    not_run = [name for name in SCHEDULERS if name not in results]
+    out: dict[str, tuple[list[str], list[str]]] = {}
+
+    def add(target: str, sender: str, ref: str | None = None):
+        refs, senders = out.setdefault(target, ([], []))
+        if ref is not None:
+            refs.append(ref)
+        if sender not in senders:
+            senders.append(sender)
+
+    for sender, part in results.items():
+        for ref in getattr(part, UNMATCHED[sender]):
+            target = LIKELY.get(ref.likely)
+            targets = not_run if target is None else [target] if target in not_run else []
+            for name in targets:
+                add(name, sender, str(ref))
+
+    if wants_changes and not out and all(changes_nothing(part) for part in results.values()):
+        for name in not_run:
+            for sender in results:
+                add(name, sender)
+    return out
+
+
+def _rerouted(feedback, refs: list[str], senders: list[str]) -> list[str]:
     """Feedback for the scheduler a request is handed to."""
-    note = (f"The {other} scheduler could not match these parts of the request "
+    who = " and ".join(f"the {LABELS[name]} scheduler" for name in senders)
+    note = (f"{who[0].upper()}{who[1:]} could not match these parts of the request "
             f"and passed them to you: " + "; ".join(refs or ["(it found nothing to change)"]))
     return [*feedback, note]
 
 
 def _part(proposal: ScheduleProposal | None, model):
-    """``model``'s part of ``proposal`` (TaskProposal or RecurringProposal),
-    or None when there is none or it is empty."""
+    """``model``'s part of ``proposal`` (TaskProposal, RecurringProposal or
+    AllDayProposal), or None when there is none or it is empty."""
     if proposal is None:
         return None
     part = model(**{name: getattr(proposal, name) for name in model.model_fields})
     return part if any(getattr(part, name) for name in model.model_fields) else None
+
+
+def _invalid(results: dict) -> bool:
+    for name, part in results.items():
+        if not isinstance(part, PARTS[name]):
+            logger.warning("The %s scheduler returned no valid %s: %r", LABELS[name], PARTS[name].__name__, part)
+            return True
+    return False
 
 
 async def run_scheduler(
@@ -239,9 +346,10 @@ async def run_scheduler(
     """Run the scheduler(s) the request's targets call for
     (``decide_route``) and combine their parts.
 
-    If only one ran and it changed nothing although the request asks for
-    changes, or it reported references it couldn't match, the other
-    scheduler gets them before the attempt is judged.
+    Parts of the request a scheduler couldn't match are handed to the
+    scheduler they likely belong to, and a request that asks for changes
+    but got none goes to the schedulers that didn't run (``_handoffs``);
+    each scheduler runs at most once more, before the attempt is judged.
 
     ``attempt`` picks the model (Sonnet first, Opus on retries).
     ``previous`` is the last attempt's proposal: each scheduler revises its
@@ -251,60 +359,34 @@ async def run_scheduler(
     so the feedback loop retries the attempt.
     """
     _, known = inventory(user_id, tz_name)
-    runs_tasks, runs_recurring = decide_route(characterized, known)
+    route = decide_route(characterized, known)
+    chosen = [name for name, runs in zip(SCHEDULERS, route) if runs]
 
     digest = upcoming(user_id, tz_name, DIGEST_DAYS)
     shared = dict(attempt=attempt, digest=digest)
 
-    calls = []
-    if runs_tasks:
-        calls.append(run_task_scheduler(user_id, characterized, profile_summary, feedback, tz_name,
-                                        previous=_part(previous, TaskProposal), **shared))
-    if runs_recurring:
-        calls.append(run_recurring_scheduler(user_id, characterized, profile_summary, feedback, tz_name,
-                                             previous=_part(previous, RecurringProposal), **shared))
+    def call(name, notes):
+        return _runner(name)(user_id, characterized, profile_summary, notes, tz_name,
+                             previous=_part(previous, PARTS[name]), **shared)
 
-    # Both at once for "both"; neither sees the other's proposal.
-    results = await asyncio.gather(*calls)
-
-    tasks = results.pop(0) if runs_tasks else None
-    recurring = results.pop(0) if runs_recurring else None
-
-    if runs_tasks and not isinstance(tasks, TaskProposal):
-        logger.warning("Task scheduler returned no valid TaskProposal: %r", tasks)
-        return None
-    if runs_recurring and not isinstance(recurring, RecurringProposal):
-        logger.warning("Recurring scheduler returned no valid RecurringProposal: %r", recurring)
+    # All at once; none sees another's proposal.
+    results = dict(zip(chosen, await asyncio.gather(*(call(name, feedback) for name in chosen))))
+    if _invalid(results):
         return None
 
-    # A request sent to the wrong scheduler: hand it to the other one.
-    wants = asks_for_changes(characterized)
-    if runs_recurring and not runs_tasks and (
-        recurring.unmatched_series_refs or (wants and changes_nothing(recurring))
-    ):
-        logger.info("Re-routing to the task scheduler: %s", recurring.unmatched_series_refs)
-        tasks = await run_task_scheduler(
-            user_id, characterized, profile_summary,
-            _rerouted(feedback, recurring.unmatched_series_refs, "recurring"), tz_name,
-            previous=_part(previous, TaskProposal), **shared,
-        )
-        if not isinstance(tasks, TaskProposal):
-            logger.warning("Re-routed task scheduler returned no valid TaskProposal: %r", tasks)
+    handoffs = _handoffs(results, asks_for_changes(characterized))
+    if handoffs:
+        logger.info("Handing over to %s: %s", ", ".join(handoffs), handoffs)
+        names = list(handoffs)
+        extra = await asyncio.gather(*(
+            call(name, _rerouted(feedback, *handoffs[name])) for name in names
+        ))
+        extra = dict(zip(names, extra))
+        if _invalid(extra):
             return None
-    elif runs_tasks and not runs_recurring and (
-        tasks.unmatched_task_refs or (wants and changes_nothing(tasks))
-    ):
-        logger.info("Re-routing to the recurring scheduler: %s", tasks.unmatched_task_refs)
-        recurring = await run_recurring_scheduler(
-            user_id, characterized, profile_summary,
-            _rerouted(feedback, tasks.unmatched_task_refs, "task"), tz_name,
-            previous=_part(previous, RecurringProposal), **shared,
-        )
-        if not isinstance(recurring, RecurringProposal):
-            logger.warning("Re-routed recurring scheduler returned no valid RecurringProposal: %r", recurring)
-            return None
+        results.update(extra)
 
-    return ScheduleProposal.combine(tasks, recurring)
+    return ScheduleProposal.combine(results.get("task"), results.get("recurring"), results.get("all_day"))
 
 
 # --- moving flexible items out of the way of fixed ones ----------------------

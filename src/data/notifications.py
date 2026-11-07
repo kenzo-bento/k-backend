@@ -162,6 +162,7 @@ class Reminder:
     task_id: int | None = None
     recurring_task_id: int | None = None
     occurrence_date: date | None = None
+    all_day_task_id: int | None = None
 
 
 @dataclass
@@ -178,16 +179,17 @@ class Delivery:
     payload: dict
     attempt_count: int
     delivered_device_ids: list[int] = field(default_factory=list)
+    all_day_task_id: int | None = None
 
 
 DELIVERY_COLUMNS = (
     "id, user_id, task_id, recurring_task_id, occurrence_date, reminder_key, scheduled_at,"
-    " starts_at, status, payload, attempt_count, delivered_device_ids"
+    " starts_at, status, payload, attempt_count, delivered_device_ids, all_day_task_id"
 )
 
 
 def _delivery(row) -> Delivery:
-    return Delivery(*row[:11], delivered_device_ids=list(row[11] or []))
+    return Delivery(*row[:11], delivered_device_ids=list(row[11] or []), all_day_task_id=row[12])
 
 
 def upsert_reminder(conn: Connection, user_id: int, reminder: Reminder) -> None:
@@ -200,10 +202,11 @@ def upsert_reminder(conn: Connection, user_id: int, reminder: Reminder) -> None:
     conn.execute(
         """
         INSERT INTO notification_deliveries
-            (user_id, task_id, recurring_task_id, occurrence_date, reminder_key,
-             scheduled_at, starts_at, payload, next_attempt_at)
+            (user_id, task_id, recurring_task_id, occurrence_date, all_day_task_id,
+             reminder_key, scheduled_at, starts_at, payload, next_attempt_at)
         VALUES (%(user_id)s, %(task_id)s, %(recurring_task_id)s, %(occurrence_date)s,
-                %(reminder_key)s, %(scheduled_at)s, %(starts_at)s, %(payload)s, %(scheduled_at)s)
+                %(all_day_task_id)s, %(reminder_key)s, %(scheduled_at)s, %(starts_at)s,
+                %(payload)s, %(scheduled_at)s)
         ON CONFLICT (reminder_key, scheduled_at) DO UPDATE SET
             payload = excluded.payload,
             starts_at = excluded.starts_at,
@@ -220,7 +223,8 @@ def upsert_reminder(conn: Connection, user_id: int, reminder: Reminder) -> None:
           AND notification_deliveries.user_id = excluded.user_id
         """,
         {"user_id": user_id, "task_id": reminder.task_id, "recurring_task_id": reminder.recurring_task_id,
-         "occurrence_date": reminder.occurrence_date, "reminder_key": reminder.reminder_key,
+         "occurrence_date": reminder.occurrence_date, "all_day_task_id": reminder.all_day_task_id,
+         "reminder_key": reminder.reminder_key,
          "scheduled_at": reminder.scheduled_at, "starts_at": reminder.starts_at,
          "payload": json.dumps(reminder.payload)},
     )

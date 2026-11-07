@@ -2,7 +2,8 @@
 
 Deterministic and idempotent. ``reconcile_user`` works out every reminder
 the user should get over the next ``HORIZON`` (one-off tasks and recurring
-occurrences, with their own offsets) and brings the queue in line: missing
+occurrences, with their own offsets, and all-day tasks, once on their first
+day at their own time of day) and brings the queue in line: missing
 reminders are queued, pending ones that no longer apply are cancelled, and
 the unique (reminder_key, scheduled_at) index means a reminder is never
 queued twice. Running it again changes nothing.
@@ -23,12 +24,15 @@ for LATE_GRACE.
 import logging
 from datetime import date, datetime, timedelta, timezone
 
+import data.all_day as all_day_data
 import data.notifications as queue
 import data.recurring as recurring_data
 import data.task as task_data
+import data.user as user_data
 import service.recurring as recurring
 from data import Connection
 from error import Missing
+from helper.time import resolve_timezone
 from model.task import REMINDER_MAX_MINUTES
 
 logger = logging.getLogger(__name__)
@@ -45,6 +49,7 @@ LATE_GRACE = timedelta(minutes=5)
 LOCK_NAMESPACE = 7_265_432
 
 NOTIFICATION_TITLE = "Upcoming task"
+ALL_DAY_TITLE = "Today"
 
 
 # --- what a reminder says ----------------------------------------------------------
@@ -55,6 +60,10 @@ def task_key(task_id: int) -> str:
 
 def occurrence_key(recurring_task_id: int, day: date) -> str:
     return f"occurrence:{recurring_task_id}:{day.isoformat()}"
+
+
+def all_day_key(all_day_task_id: int) -> str:
+    return f"allday:{all_day_task_id}"
 
 
 def lead_time(minutes: int) -> str:
@@ -112,6 +121,32 @@ def occurrence_reminder(item) -> queue.Reminder:
     )
 
 
+def all_day_reminder(task, tz) -> queue.Reminder:
+    """The reminder for an all-day task: on ``start_date`` at its
+    ``reminder_time`` in the user's zone. Its ``starts_at`` is that moment
+    too, since the item has no start time of its own."""
+    at = datetime.combine(task.start_date, task.reminder_time, tzinfo=tz).astimezone(timezone.utc)
+    if task.end_date > task.start_date:
+        body = f"{task.name} starts today and runs through {task.end_date:%a %b} {task.end_date.day}."
+    else:
+        body = f"{task.name} is today."
+    key = all_day_key(task.id)
+    payload = {
+        "title": ALL_DAY_TITLE, "body": body, "url": f"/calendar?all_day={task.id}",
+        "reminder_key": key, "task_id": None, "recurring_task_id": None,
+        "occurrence_date": None, "all_day_task_id": task.id,
+    }
+    return queue.Reminder(reminder_key=key, scheduled_at=at, starts_at=at, payload=payload,
+                          all_day_task_id=task.id)
+
+
+def _user_tz(conn: Connection, user_id: int):
+    try:
+        return resolve_timezone(user_data.get_one_by_id(conn, user_id).timezone)
+    except Missing:
+        return resolve_timezone(None)
+
+
 # --- which reminders should exist -----------------------------------------------------
 
 def desired(conn: Connection, user_id: int, now: datetime) -> list[queue.Reminder]:
@@ -126,6 +161,10 @@ def desired(conn: Connection, user_id: int, now: datetime) -> list[queue.Reminde
         occurrence_reminder(o) for o in recurring.expand(conn, user_id, now, latest_start)
         if o.reminder_enabled and not o.completed and o.start_time > now
     ]
+    # A day either side of the window in UTC covers every zone.
+    tz = _user_tz(conn, user_id)
+    first, last = (now - timedelta(days=1)).date(), (window_end + timedelta(days=1)).date()
+    reminders += [all_day_reminder(t, tz) for t in all_day_data.get_reminder_candidates(conn, user_id, first, last)]
     return [r for r in reminders if now < r.scheduled_at <= window_end]
 
 
@@ -144,6 +183,11 @@ def recheck(conn: Connection, delivery: queue.Delivery, now: datetime) -> queue.
             if item is None or item.completed or not item.reminder_enabled:
                 return None
             current = occurrence_reminder(item)
+        elif delivery.all_day_task_id is not None:
+            task = all_day_data.get_one(conn, delivery.all_day_task_id, delivery.user_id)
+            if task.completed or not task.reminder_enabled:
+                return None
+            current = all_day_reminder(task, _user_tz(conn, delivery.user_id))
         else:
             return None   # its task or series was deleted
     except Missing:

@@ -343,14 +343,23 @@ def test_untitled_event_is_imported_as_busy(conn, user, connected, make_event):
 
 def test_skips_what_a_task_cannot_hold(conn, user, connected, make_event):
     connected.changes = [
-        make_event("all-day", all_day=True),
         make_event("past", hours=-48),
         make_event("zero-length", length=0),
         make_event("deleted-unknown", status="cancelled"),
     ]
 
-    assert sync(conn, user) == {"skipped": 1, "ignored": 3}
+    assert sync(conn, user) == {"ignored": 3}
     assert task_data.get_all(conn, user.user_id) == []
+
+
+def test_an_all_day_event_is_imported_as_an_all_day_task_not_a_timed_one(conn, user, connected, make_event):
+    import data.all_day as all_day_data
+    connected.changes = [make_event("all-day", all_day=True)]
+
+    assert sync(conn, user) == {"imported": 1}
+    assert task_data.get_all(conn, user.user_id) == []
+    [item] = all_day_data.get_all(conn, user.user_id)
+    assert (item.name, item.source) == ("all-day", "all-day")
 
 
 def test_replaying_the_same_changes_is_harmless(conn, user, connected, make_event):
@@ -462,10 +471,18 @@ def test_cancelled_in_google_but_edited_later_in_k_is_recreated(conn, user, conn
     assert links(conn, user.user_id) == {new_event_id: imported.id}
 
 
-def test_linked_event_turned_all_day_is_skipped(conn, user, connected, make_event, imported, now):
+def test_linked_event_turned_all_day_becomes_an_all_day_task(conn, user, connected, make_event, imported, now):
+    import data.all_day as all_day_data
     connected.changes = [make_event("evt-1", all_day=True, updated=now + timedelta(hours=1))]
-    assert sync(conn, user) == {"skipped": 1}
-    assert task_data.get_one(conn, imported.id, user.user_id).name == "Dentist"
+
+    assert sync(conn, user) == {"converted": 1}
+    assert task_data.get_all(conn, user.user_id) == []
+    [item] = all_day_data.get_all(conn, user.user_id)
+    assert (item.name, item.fixed) == ("evt-1", imported.fixed)
+    assert links(conn, user.user_id) == {}
+
+    # The event stays linked to the new item: the next sync sees no change.
+    assert sync(conn, user) == {"unchanged": 1}
 
 
 # --- incremental sync: K-created events, deletions, reconnects -----------------

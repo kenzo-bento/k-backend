@@ -54,3 +54,14 @@ def test_the_first_attempt_scheduler_runs_on_sonnet():
     finally:
         scheduler_module.create_agent = original
     assert models == {"claude-sonnet-5": "scheduler", None: "scheduler"}
+
+
+def test_the_all_day_scheduler_is_a_plain_agent_with_its_own_tools():
+    from agents.all_day_scheduler import all_day_scheduler_agent, all_day_scheduler_agent_fast
+    from agents.factory import MODEL_CALL_LIMITS, PLAIN_AGENTS, TOOL_CALL_LIMITS
+
+    assert tools(all_day_scheduler_agent) == tools(all_day_scheduler_agent_fast) == \
+        {"get_all_day_tasks", "get_next_week_tasks"}
+    assert "all_day_scheduler" in PLAIN_AGENTS
+    assert "all_day_scheduler" in MODEL_CALL_LIMITS and "all_day_scheduler" in TOOL_CALL_LIMITS
+    assert any("ToolCallLimitMiddleware" in name for name in all_day_scheduler_agent.nodes)

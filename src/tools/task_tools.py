@@ -6,6 +6,7 @@ from langchain.tools import tool, ToolRuntime
 from pydantic import BaseModel, ValidationError
 
 from agents.factory import AgentContext
+import data.all_day as all_day_data
 import data.recurring as recurring_data
 import data.task as data
 from data import get_db
@@ -14,6 +15,7 @@ from data.task import request_to_utc
 from error import Missing
 from helper.time import resolve_timezone
 from metrics.metrics import SCORE_MAX, evaluate_schedule
+from model.all_day import AllDayTask
 from model.task import CalendarItem, RecurringTask, Task
 from service.calendar import as_task, load_items, synthetic_id
 from service.recurring import expand
@@ -269,5 +271,36 @@ def get_recurring_tasks(runtime: ToolRuntime[AgentContext]) -> list[RecurringTas
     conn = get_db()
     try:
         return recurring_data.get_active(conn, user_id, datetime.now(timezone.utc).date())
+    finally:
+        conn.close()
+
+ALL_DAY_DEFAULT_AHEAD = timedelta(days=60)
+ALL_DAY_MAX_SPAN = timedelta(days=400)
+
+
+@tool
+def get_all_day_tasks(
+    runtime: ToolRuntime[AgentContext],
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[AllDayTask]:
+    """Retrieve the user's all-day items covering any day between two local
+    dates (inclusive). This is the authoritative source for all-day IDs.
+
+    An all-day item has ``start_date`` and ``end_date`` (inclusive), local
+    calendar dates with no time of day; it never blocks time. Defaults to
+    today through the next 60 days; one call covers at most 400 days.
+
+    Use this before creating an all-day item, to avoid duplicating one, and
+    before updating or deleting one, to get its real ID. Never invent IDs.
+    """
+    first = start_date or _today(runtime)
+    last = end_date or (first + ALL_DAY_DEFAULT_AHEAD)
+    if last < first:
+        first, last = last, first
+    last = min(last, first + ALL_DAY_MAX_SPAN)
+    conn = get_db()
+    try:
+        return all_day_data.get_range(conn, int(runtime.context['user_id']), first, last)
     finally:
         conn.close()

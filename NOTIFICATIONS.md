@@ -25,7 +25,9 @@ task / series / occurrence change ─ commit ─▶ service.notifications.sync_a
   which reminders exist and when; APNs and Web Push only deliver.
 - **Deterministic and idempotent.** `reconcile_user` computes the reminders
   a user should get over the next 14 days (one-off tasks and recurring
-  occurrences, each with its own offset) and brings the queue in line:
+  occurrences, each with its own offset, and all-day tasks, once on their
+  first day at their own `reminder_time`, 09:00 by default, in the user's
+  zone; key `allday:<id>`) and brings the queue in line:
   missing ones are queued, pending ones that no longer apply are
   cancelled. `(reminder_key, scheduled_at)` is unique, so nothing is queued
   twice. It runs after every committed change from the task API, the

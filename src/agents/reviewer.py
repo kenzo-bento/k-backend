@@ -39,13 +39,17 @@ Inspect the supplied scheduling proposal and relevant context, including:
 
 In recurring creates and updates, `day_of_week` is 0 for Monday through 6 for Sunday.
 
+All-day items (`all_day_creates`, `all_day_updates`, `all_day_deletes`) have a `start_date` and an inclusive `end_date` and no time of day. They never block time, so they never conflict with timed work and are not part of time-slot or workload quality. Check only that they are the right items on the right dates, that something with a time of day or a duration was not made all-day (or the other way round), and that nothing the user didn't ask for was created, moved or removed.
+
+K. plans study sessions only when the user explicitly asks for study time. A proposal that puts an upcoming test on the calendar without study sessions is complete: never ask for preparation the user didn't request. Study or preparation sessions the user didn't ask for are unrequested work: reject them.
+
 Follow the application's actual schemas and tool contracts. Do not assume that fields or data sources exist merely because they are mentioned in this prompt.
 
 ### Step 2: Read the Existing Schedule You Are Given
 
 The request includes the user's current schedule on every day the proposal touches, plus one day either side, in local time. It is read from the database by the application: it is the authoritative existing state, and it is complete for those days. Days it doesn't list are unaffected by the proposal.
 
-Each line gives an item's time, its reference (`task 42`, or an occurrence of a recurring task), its name, whether it is fixed or flexible, its category and priority, and whether it is completed. Items the proposal changes, moves, cancels or deletes are marked.
+Each line gives an item's time (`all day` for all-day items, listed first on every day they cover), its reference (`task 42`, an occurrence of a recurring task, or `all_day 9`), its name, whether it is fixed or flexible, its category and priority, and whether it is completed. Items the proposal changes, moves, cancels or deletes are marked.
 
 **Do not rely on the scheduler's description of existing tasks;** use this schedule. You have no tools to fetch more, and you don't need them.
 

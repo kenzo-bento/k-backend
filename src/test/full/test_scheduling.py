@@ -37,7 +37,7 @@ def agents(monkeypatch):
 
     async def characterizer(**kwargs):
         return CharacterizedRequest(original_prompt=kwargs["user_prompt"], intent="schedule",
-                                    recurring="no", requires_clarification=False)
+                                    schedulers=["task"], requires_clarification=False)
 
     async def scheduler(user_id, characterized, profile, feedback, tz, **kwargs):
         state["feedback"].append(list(feedback))

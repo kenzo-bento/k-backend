@@ -22,7 +22,7 @@ def proposal(name: str) -> ScheduleProposal:
     )])
 
 
-CHARACTERIZED = CharacterizedRequest(original_prompt="p", intent="add", recurring="no",
+CHARACTERIZED = CharacterizedRequest(original_prompt="p", intent="add", schedulers=["task"],
                                      requires_clarification=False)
 APPROVED = ReviewResult(approved=True, overall_assessment="ok")
 REJECTED = ReviewResult(approved=False, quality_issues=["too packed"],
@@ -304,7 +304,7 @@ def test_attempts_are_numbered_and_a_retry_revises_the_previous_proposal(agents)
 
 from schemas.characterized_request import RequestTarget
 
-TARGETED = CharacterizedRequest(original_prompt="p", intent="cancel", recurring="yes", requires_clarification=False,
+TARGETED = CharacterizedRequest(original_prompt="p", intent="cancel", schedulers=["recurring"], requires_clarification=False,
                                 targets=[RequestTarget(kind="task", id=41, quote="work out on Wednesday")])
 
 
@@ -336,3 +336,165 @@ def test_lasting_rules_ride_along_to_the_writer(agents):
 
     result = generate(script)
     assert result.remember == ["No workouts on Wednesdays."] and result.changes_nothing()
+
+
+# --- asking the user -----------------------------------------------------------------
+
+from error import ClarificationNeeded
+from model.prompt import FollowUp
+from schemas.characterized_request import Clarification, ClarificationOption
+
+
+def asking(kind="missing_time", **fields):
+    question = Clarification(kind=kind, question="What time is your meeting on Thursday?",
+                             options=[ClarificationOption(label=f"Option {i}", answer=f"Answer {i}") for i in range(3)])
+    return CHARACTERIZED.model_copy(update={"clarification": question, "summary": "Adding a meeting.", **fields})
+
+
+def ask(script, allow=True, follow_up=None, on_understood=None):
+    return asyncio.run(loop.generate_schedule(
+        user_id=1, user_prompt="I have a meeting on Thursday", timezone="UTC",
+        validate_proposal=script["validate"], allow_clarification=allow, follow_up=follow_up,
+        on_understood=on_understood,
+    ))
+
+
+def test_a_missing_time_is_asked_before_any_scheduler_runs(agents):
+    script, seen = agents
+    script["characterizer"] = [asking()]
+
+    with pytest.raises(ClarificationNeeded) as raised:
+        ask(script)
+
+    assert seen["scheduler_calls"] == []
+    question = raised.value.clarification
+    assert raised.value.original_prompt == "I have a meeting on Thursday"
+    # A missing time is typed in: the characterizer's options are dropped.
+    assert question.options == []
+    assert question.allow_free_text
+
+
+def test_which_item_keeps_the_characterizers_options(agents):
+    script, _ = agents
+    script["characterizer"] = [asking("which_item")]
+    with pytest.raises(ClarificationNeeded) as raised:
+        ask(script)
+    assert [o.label for o in raised.value.clarification.options] == ["Option 0", "Option 1", "Option 2"]
+
+
+@pytest.mark.parametrize("case", ["not allowed", "answer", "other kind"])
+def test_no_question_when_the_client_cant_show_one_for_an_answer_or_an_unasked_kind(agents, case):
+    script, seen = agents
+    script["characterizer"] = [asking("other" if case == "other kind" else "missing_time")] * loop.MAX_ATTEMPTS
+    follow_up = FollowUp(original_prompt="meeting Thursday", question="What time?", answer="2pm") \
+        if case == "answer" else None
+
+    result = ask(script, allow=case != "not allowed", follow_up=follow_up)
+
+    assert names(result) == ["attempt 1"]
+    assert len(seen["scheduler_calls"]) == 1
+
+
+def test_a_retry_never_asks(agents):
+    script, _ = agents
+    script["characterizer"] = [CHARACTERIZED, asking(), asking()]
+    script["reviewer"] = [REJECTED, APPROVED, APPROVED]
+    assert names(ask(script)) == ["attempt 2"]
+
+
+def test_understood_is_reported_once_after_the_first_characterization(agents):
+    script, _ = agents
+    script["characterizer"] = [CHARACTERIZED.model_copy(update={"summary": "Adding study time."})] * 3
+    script["reviewer"] = [REJECTED, APPROVED, APPROVED]
+    told = []
+
+    async def on_understood(summary):
+        told.append(summary)
+
+    ask(script, on_understood=on_understood)
+    assert told == ["Adding study time."]
+
+
+def test_the_characterizer_gets_the_follow_up(agents, monkeypatch):
+    script, _ = agents
+    calls = []
+
+    async def characterizer(**kwargs):
+        calls.append(kwargs)
+        return CHARACTERIZED
+
+    monkeypatch.setattr(loop, "run_characterizer", characterizer)
+    follow_up = FollowUp(original_prompt="meeting Thursday", question="What time?", answer="2pm")
+    ask(script, follow_up=follow_up)
+    assert calls[0]["follow_up"] == follow_up
+
+
+def test_the_characterizer_prompt_reads_an_answer_with_its_question():
+    from workflows.characterizing_workflow import _request_section
+    text = _request_section("2pm", FollowUp(original_prompt="I have a meeting on Thursday",
+                                            question="What time is your meeting?", answer="2pm"))
+    assert "I have a meeting on Thursday" in text and "K. asked: What time is your meeting?" in text
+    assert "The user answered: 2pm" in text and "set clarification to null" in text
+    assert _request_section("plan my week", None).strip().endswith("plan my week")
+
+
+# --- spoken requests (Siri) -----------------------------------------------------------
+
+from error import Answered
+
+
+def speak(script, channel="voice"):
+    return asyncio.run(loop.generate_schedule(
+        user_id=1, user_prompt="am I free friday afternoon", timezone="UTC",
+        validate_proposal=script["validate"], allow_clarification=True, channel=channel,
+    ))
+
+
+def test_a_spoken_question_is_answered_without_planning(agents, monkeypatch):
+    script, seen = agents
+    script["characterizer"] = [CHARACTERIZED.model_copy(update={"request_type": "question"})]
+    asked = []
+
+    async def answerer(user_id, tz, characterized, question):
+        asked.append(question)
+        return "You're free Friday afternoon."
+    monkeypatch.setattr(loop, "run_answerer", answerer)
+
+    with pytest.raises(Answered) as raised:
+        speak(script)
+
+    assert (raised.value.kind, raised.value.speech) == ("answer", "You're free Friday afternoon.")
+    assert asked == ["am I free friday afternoon"]
+    assert seen["scheduler_calls"] == []
+
+
+def test_thats_all_ends_a_spoken_conversation(agents):
+    script, seen = agents
+    script["characterizer"] = [CHARACTERIZED.model_copy(update={"request_type": "dismiss"})]
+    with pytest.raises(Answered) as raised:
+        speak(script)
+    assert raised.value.kind == "dismiss"
+    assert seen["scheduler_calls"] == []
+
+
+@pytest.mark.parametrize("request_type", ["question", "dismiss"])
+def test_typed_requests_always_plan(agents, request_type):
+    script, seen = agents
+    script["characterizer"] = [CHARACTERIZED.model_copy(update={"request_type": request_type})] * 3
+    assert names(speak(script, channel="text")) == ["attempt 1"]
+
+
+def test_the_question_range_picks_the_days(conn):
+    from datetime import date
+    from schemas.characterized_request import QuestionRange
+    from workflows.answering_workflow import MAX_QUESTION_DAYS, question_days
+
+    today = date(2027, 1, 4)
+    none = CHARACTERIZED
+    assert question_days(none, today) == [today + timedelta(days=i) for i in range(7)]
+    friday = CHARACTERIZED.model_copy(update={"question_range": QuestionRange(
+        start_date=date(2027, 1, 8), end_date=date(2027, 1, 8))})
+    assert question_days(friday, today) == [date(2027, 1, 8)]
+    huge = CHARACTERIZED.model_copy(update={"question_range": QuestionRange(
+        start_date=date(2027, 1, 1), end_date=date(2027, 12, 31))})
+    assert len(question_days(huge, today)) == MAX_QUESTION_DAYS

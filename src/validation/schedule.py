@@ -7,6 +7,11 @@ moves or cancels an occurrence of a fixed series without the user asking,
 or creates a task or moves one into the past, is rejected and fed back to
 the agents instead of being written.
 
+All-day tasks never block time, so they take no part in the overlap
+checks. Their changes are checked on their own (``_all_day_issues``): real
+ids, dates in order and not over before today, and no change to the dates
+of a fixed one (or its removal) unless the user asked for it.
+
 It builds the user's schedule as it will be after the proposal -- stored
 tasks, plus recurring occurrences expanded from their rules and exceptions
 (``service.recurring.expand_rules``), with every change applied -- and
@@ -30,6 +35,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+import data.all_day as all_day_data
 import data.exceptions as exceptions_data
 import data.recurring as recurring_data
 from data import get_db
@@ -173,6 +179,7 @@ async def validate_proposal(
     conn = get_db()
     try:
         stored = get_all(conn, user_id)
+        stored_all_day = {task.id: task for task in all_day_data.get_all(conn, user_id)}
         rules = {rule.id: rule for rule in recurring_data.get_all(conn, user_id)}
         exceptions = exceptions_data.get_in_range(conn, user_id, first, last, now, window_end)
         # The current exception of each occurrence the proposal touches,
@@ -193,6 +200,12 @@ async def validate_proposal(
         issues.append(f"task {task_id} is both updated and deleted")
 
     issues += _recurring_issues(proposal, set(rules), rule_update_ids, rule_delete_ids)
+
+    all_day_issues, all_day_conflicts = _all_day_issues(
+        proposal, stored_all_day, datetime.now(tz).date(), user_prompt,
+    )
+    issues += all_day_issues
+    conflicts += all_day_conflicts
 
     # --- stored tasks, after deletes and updates -----------------------------
 
@@ -515,3 +528,74 @@ def _recurring_issues(
             issues.append(f"update to recurring task {update.id} changes nothing")
 
     return issues
+
+
+def _all_day_issues(
+    proposal: ScheduleProposal,
+    stored: dict,
+    today: date,
+    user_prompt: str | None,
+) -> tuple[list[str], list[str]]:
+    """Problems with the proposal's all-day changes, as (issues, conflicts).
+
+    ``stored`` is the user's all-day tasks by id; ``today`` is the date in
+    the user's zone. An item may not be over before today, though one that
+    started earlier and runs into today is fine.
+    """
+    issues: list[str] = []
+    conflicts: list[str] = []
+
+    def asked(op) -> bool:
+        return op.user_requested and quoted_in(op.source_text, user_prompt)
+
+    for index, create in enumerate(proposal.all_day_creates):
+        if create.end_date < today:
+            issues.append(
+                f"all_day_creates[{index}] ({create.name}) ends before today ({today.isoformat()}); "
+                "use a date from today on"
+            )
+            conflicts.append(f"{create.name} would be in the past")
+
+    deleted = [delete.all_day_task_id for delete in proposal.all_day_deletes]
+    updated = [update.id for update in proposal.all_day_updates]
+    for task_id in sorted(set(deleted) & set(updated)):
+        issues.append(f"all-day task {task_id} is both updated and deleted")
+
+    seen: set[int] = set()
+    for update in proposal.all_day_updates:
+        task = stored.get(update.id)
+        if task is None:
+            issues.append(f"update targets unknown all-day task id {update.id}")
+            continue
+        if update.id in seen:
+            issues.append(f"multiple updates target all-day task {update.id}")
+            continue
+        seen.add(update.id)
+
+        start = update.start_date or task.start_date
+        end = update.end_date or task.end_date
+        if end < start:
+            issues.append(f"all-day task {update.id} would end before it starts")
+        moved = (start, end) != (task.start_date, task.end_date)
+        if moved and end < today:
+            issues.append(f"all-day task {update.id} would be moved into the past")
+            conflicts.append(f"{task.name} would be moved into the past")
+        if moved and task.fixed and not asked(update):
+            issues.append(
+                f"all-day task {update.id} ({task.name}) is fixed; its dates can only change when the "
+                "user asked for it: set user_requested and quote the user's words in source_text"
+            )
+
+    for task_id in sorted(set(d for d in deleted if deleted.count(d) > 1)):
+        issues.append(f"all-day task {task_id} is deleted more than once")
+    for delete in proposal.all_day_deletes:
+        task = stored.get(delete.all_day_task_id)
+        if task is None:
+            issues.append(f"delete targets unknown all-day task id {delete.all_day_task_id}")
+        elif task.fixed and not asked(delete):
+            issues.append(
+                f"all-day task {task.id} ({task.name}) is fixed and can only be removed when the user "
+                "asked for it: set user_requested and quote the user's words in source_text"
+            )
+
+    return issues, conflicts
