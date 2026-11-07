@@ -144,6 +144,27 @@ def modify(
     with conn:
         return data.modify(conn, user_id, new_name, timezone)
 
-def delete(conn: Connection, user_id : int) -> None:
+def delete(conn: Connection, user_id: int, password: str) -> None:
+    """Delete the user's account and everything in it, for good.
+
+    ``password`` must be the account's password (``IncorrectPassword``
+    otherwise). Google Calendar is disconnected and its access revoked
+    first; events already in the user's Google Calendar stay there. Then
+    every row of theirs is deleted in one transaction. Nothing is kept.
+    """
+    import logging
+    import service.integration as integration
+    from error import IncorrectPassword
+
+    user = data.get_one_by_id_hashed(conn, user_id)
+    if not verify_password(password, user.hash):
+        raise IncorrectPassword()
+
+    try:
+        integration.disconnect(conn, user_id)
+    except Exception:
+        # Best effort: the erase below removes the stored credentials anyway.
+        logging.getLogger(__name__).exception("Google disconnect failed while deleting user %s", user_id)
+
     with conn:
-        return data.delete(conn, user_id)
+        data.erase(conn, user_id)

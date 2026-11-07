@@ -86,17 +86,24 @@ def test_modify_to_taken_name(conn):
         user_data.modify(conn, bob.user_id, new_name="alice")
 
 
-def test_delete_archives_into_xuser(conn):
+def test_erase_keeps_no_copy(conn):
     user = create(conn)
     with conn:
-        user_data.delete(conn, user.user_id)
+        user_data.erase(conn, user.user_id)
 
     with pytest.raises(Missing):
         user_data.get_one_by_id(conn, user.user_id)
-    archived = conn.execute("select name, hash from xuser where user_id = %s", (user.user_id,)).fetchone()
-    assert archived == ("alice", "hashed")
+    assert conn.execute("select count(*) from xuser where user_id = %s", (user.user_id,)).fetchone() == (0,)
 
 
-def test_delete_missing_user(conn):
+def test_erase_missing_user(conn):
     with pytest.raises(Missing):
-        user_data.delete(conn, 999)
+        user_data.erase(conn, 999)
+
+
+def test_erase_covers_every_table_with_a_user_id(conn):
+    tables = {row[0] for row in conn.execute(
+        """select table_name from information_schema.columns
+           where table_schema = current_schema() and column_name = 'user_id'"""
+    ).fetchall()}
+    assert tables - {"user"} == set(user_data.USER_TABLES)

@@ -7,7 +7,9 @@ from model.user import User, UserCreate
 from auth import get_current_user
 from data import db
 import service.user as service
-from error import Missing, Duplicate
+from error import IncorrectPassword, Missing, Duplicate
+from pydantic import BaseModel
+from web.auth import clear_refresh_cookie
 from limiter import client_ip, limiter
 import service.auth_tokens as auth_tokens
 from web.auth import access_token_body, set_refresh_cookie
@@ -101,14 +103,27 @@ def modify(
     except Missing as exc:
         raise HTTPException(status_code = 404, detail = exc.msg)
 
-@router.delete("/me")
+class AccountDelete(BaseModel):
+    """The account's password, to confirm deleting it."""
+    password: str
+
+
+@router.delete("/me", status_code = 204)
+@limiter.limit("5/minute")
 def delete(
+    request: Request,
+    response: Response,
+    body: AccountDelete,
     current_user: User = Depends(get_current_user),
     conn: Connection = Depends(db),
 ) -> None:
+    """Delete the account and all its data, for good. Needs the password;
+    403 if it's wrong. Google is disconnected; events already in Google
+    Calendar stay. Clears this browser's refresh cookie."""
     try:
-        return service.delete(conn, current_user.user_id)
-    except Duplicate as exc:
-        raise HTTPException(status_code = 409, detail = exc.msg)
+        service.delete(conn, current_user.user_id, body.password)
+    except IncorrectPassword:
+        raise HTTPException(status_code = 403, detail = "Incorrect password")
     except Missing as exc:
         raise HTTPException(status_code = 404, detail = exc.msg)
+    clear_refresh_cookie(response)

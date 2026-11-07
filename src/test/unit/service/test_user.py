@@ -86,5 +86,21 @@ def test_token_without_exp_is_rejected():
 
 def test_current_user_for_deleted_user_is_none(conn, user):
     token = user_service.create_access_token({"sub": str(user.user_id)})
-    user_service.delete(conn, user.user_id)
+    user_service.delete(conn, user.user_id, "correct-horse")
     assert user_service.get_current_user(conn, token) is None
+
+
+def test_delete_with_the_wrong_password_keeps_the_account(conn, user):
+    from error import IncorrectPassword
+    with pytest.raises(IncorrectPassword):
+        user_service.delete(conn, user.user_id, "wrong")
+    assert user_service.get_current_user(conn, user_service.create_access_token({"sub": str(user.user_id)}))
+
+
+def test_delete_disconnects_google_and_leaves_its_events(conn, user, connect_google, fake_google):
+    import data.integration as integration_data
+    connect_google(user.user_id)
+    user_service.delete(conn, user.user_id, "correct-horse")
+    assert integration_data.get_integration(conn, user.user_id) is None
+    assert fake_google.revoked  # access revoked at Google
+    assert fake_google.called("delete") == []  # no calendar events removed

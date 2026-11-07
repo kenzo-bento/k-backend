@@ -166,18 +166,38 @@ def modify(
         ) from e
 
 
-def delete(conn: Connection, user_id: int) -> None:
-    """Archive a user and remove them from the active user table."""
-    user = get_one_by_id_hashed(conn, user_id)
+# Every table that holds a user's rows, children before parents. Rows of
+# recurring_exception and project_progress go with their recurring task and
+# project (ON DELETE CASCADE). A test checks this against every table with
+# a user_id column, so a new table can't be forgotten.
+USER_TABLES = (
+    "notification_deliveries",
+    "push_devices",
+    "refresh_token",
+    "all_day_google_map",
+    "recurring_google_map",
+    "recurring_google_cleanup",
+    "map",
+    "google_watch_channels",
+    "google_integration",
+    "xall_day_task",
+    "all_day_task",
+    "xtasks",
+    "task",
+    "recurring_task",
+    "habit",
+    "weekly_evaluation",
+    "project",
+    "profile",
+    "xuser",
+)
 
-    # Archive the user first.
-    create_xuser(conn, user)
 
-    # Remove the user from the active table.
-    curs = conn.execute(
-        'DELETE FROM "user" WHERE user_id = %s',
-        (user_id,),
-    )
-
-    if curs.rowcount != 1:
-        raise Missing(msg=f"User {user_id} not found")
+def erase(conn: Connection, user_id: int) -> None:
+    """Permanently delete a user and every row of theirs; the caller owns
+    the transaction. Nothing is archived. Raises Missing if there is no
+    such user."""
+    get_one_by_id(conn, user_id)
+    for table in USER_TABLES:
+        conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (user_id,))
+    conn.execute('DELETE FROM "user" WHERE user_id = %s', (user_id,))

@@ -39,3 +39,7 @@ class Answered(Exception):
         super().__init__(speech)
         self.speech = speech
         self.kind = kind
+
+
+class IncorrectPassword(Exception):
+    """A password the user gave to confirm a sensitive action was wrong."""

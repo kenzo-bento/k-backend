@@ -87,7 +87,17 @@ def test_modify_errors(client_for, stub):
     assert client.patch("/user/me", params={"new_name": "bob"}).status_code == 404
 
 
-def test_delete(client_for, stub):
+def test_delete_needs_the_password(client_for, stub):
+    from error import IncorrectPassword
+    client = client_for(web_user.router)
+
     calls = stub(user_service, "delete")
-    assert client_for(web_user.router).delete("/user/me").status_code == 200
-    assert calls[0][0][1] == 1
+    response = client.request("DELETE", "/user/me", json={"password": "secret"})
+    assert response.status_code == 204
+    assert calls[0][0][1:] == (1, "secret")
+    assert "k_refresh" in response.headers.get("set-cookie", "")
+
+    assert client.request("DELETE", "/user/me").status_code == 422
+    stub(user_service, "delete", IncorrectPassword())
+    response = client.request("DELETE", "/user/me", json={"password": "wrong"})
+    assert (response.status_code, response.json()["detail"]) == (403, "Incorrect password")

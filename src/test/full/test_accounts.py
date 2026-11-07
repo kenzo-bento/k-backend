@@ -50,11 +50,33 @@ def test_rename_to_a_taken_name(client, register):
     assert client.patch("/user/me", params={"new_name": "alice"}, headers=bob).status_code == 409
 
 
-def test_deleted_user_cannot_use_their_token(client, register):
+def test_deleted_user_cannot_use_their_token(client, register, password):
     _, headers = register("alice")
-    assert client.delete("/user/me", headers=headers).status_code == 200
+    assert client.request("DELETE", "/user/me", json={"password": password}, headers=headers).status_code == 204
     assert client.get("/user/me", headers=headers).status_code == 401
-    assert client.post("/user/token", data={"username": "alice", "password": "x"}).status_code == 401
+    assert client.post("/user/token", data={"username": "alice", "password": password}).status_code == 401
+
+
+def test_deleting_needs_the_right_password(client, register):
+    _, headers = register("alice")
+    assert client.request("DELETE", "/user/me", json={"password": "wrong"}, headers=headers).status_code == 403
+    assert client.get("/user/me", headers=headers).status_code == 200
+
+
+def test_deleting_erases_everything_and_frees_the_name(client, register, password, conn):
+    user, headers = register("alice")
+    client.post("/task", json={"name": "Essay", "start_time": "2030-01-07T09:00:00Z",
+                               "end_time": "2030-01-07T10:00:00Z", "priority": 3, "fixed": False,
+                               "category": "work"}, headers=headers)
+    client.post("/all-day", json={"name": "Trip", "start_date": "2030-01-08", "category": "personal"},
+                headers=headers)
+
+    assert client.request("DELETE", "/user/me", json={"password": password}, headers=headers).status_code == 204
+
+    for table in ("task", "all_day_task", "xuser", "refresh_token"):
+        assert conn.execute(f"select count(*) from {table} where user_id = %s",
+                            (user["user_id"],)).fetchone() == (0,), table
+    register("alice")  # the name and email can be used again
 
 
 def test_onboarding_profile(client, register):
