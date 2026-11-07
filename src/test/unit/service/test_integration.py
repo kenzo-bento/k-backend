@@ -684,3 +684,95 @@ def test_disconnect_survives_revoke_failure(conn, user, connect_google, fake_goo
     monkeypatch.setattr(google.requests, "post", offline)
     google.disconnect(conn, user.user_id)
     assert integration_data.get_integration(conn, user.user_id) is None
+
+
+# --- exporting what K. already has, after connecting ---------------------------------
+
+def inserted_names(fake):
+    return sorted(body["summary"] for _, _, body in fake.called("insert"))
+
+
+def test_first_sync_exports_existing_k_tasks(conn, user, connected, make_task):
+    task = make_task(user.user_id, "Essay", hours=30)
+
+    assert sync(conn, user) == {"exported": 1}
+
+    [(_, event_id, body)] = connected.called("insert")
+    assert body["extendedProperties"]["private"]["k_task_id"] == str(task.id)
+    assert links(conn, user.user_id) == {event_id: task.id}
+
+    # Incremental syncs don't export again.
+    connected.calls.clear()
+    assert sync(conn, user) == {}
+    assert connected.called("insert") == []
+
+
+def test_export_skips_what_is_over_or_came_from_google(conn, user, connected, make_task, make_event):
+    make_task(user.user_id, "Yesterday", hours=-30)
+    make_task(user.user_id, "Upcoming", hours=30)
+    connected.changes = [make_event("evt-g", hours=40, summary="From Google")]
+
+    assert sync(conn, user) == {"imported": 1, "exported": 1}
+    assert inserted_names(connected) == ["Upcoming"]
+
+
+def test_after_a_reconnect_k_events_are_relinked_not_exported_twice(conn, user, connected, make_task,
+                                                                   make_event, now):
+    task = make_task(user.user_id, "Essay", hours=30, updated_at=now)
+    # Pushed under the previous connection: still in Google, carrying the task id.
+    connected.changes = [make_event("evt-old", hours=30, summary="Essay", k_task_id=task.id, updated=now)]
+
+    assert sync(conn, user) == {"unchanged": 1}
+    assert connected.called("insert") == []
+    assert links(conn, user.user_id) == {"evt-old": task.id}
+
+
+def test_first_sync_exports_series_and_all_day_items(conn, user, connected):
+    from datetime import date, time
+    import data.all_day as all_day_data
+    import data.all_day_google as all_day_links
+    import data.recurring_google as recurring_google
+    import service.recurring as recurring_service
+    from model.all_day import AllDayTaskCreate
+    from model.task import RecurringTaskCreate
+
+    today = datetime.now(timezone.utc).date()
+    with conn:
+        [rule] = recurring_service.create(conn, user.user_id, [RecurringTaskCreate(
+            title="Gym", day_of_week=0, start_time=time(18), end_time=time(19), fixed=False,
+            start_date=today, category="personal", timezone="UTC")])
+        [item] = all_day_data.create(conn, [AllDayTaskCreate(
+            name="Trip", start_date=today + timedelta(days=3), category="personal")], user.user_id)
+        all_day_data.create(conn, [AllDayTaskCreate(
+            name="Old trip", start_date=today - timedelta(days=9), category="personal")], user.user_id)
+    connected.calls.clear()
+
+    assert sync(conn, user) == {"exported": 2}
+    assert inserted_names(connected) == ["Gym", "Trip"]
+    assert recurring_google.get_event_id(conn, user.user_id, rule.id)
+    assert all_day_links.get_event_id(conn, user.user_id, item.id)
+
+
+def test_an_expired_token_full_sync_exports_what_failed_before(conn, user, connected, make_task):
+    connected.fail["insert"] = 500
+    task = make_task(user.user_id, "Essay", hours=30)
+    sync(conn, user)  # the export's push failed: still unlinked
+    assert links(conn, user.user_id) == {}
+
+    del connected.fail["insert"]
+    connected.token_gone = True
+    assert sync(conn, user) == {"exported": 1}
+    assert list(links(conn, user.user_id).values()) == [task.id]
+
+
+def test_startup_exports_for_every_connected_user(conn, make_user, connect_google, fake_google, make_task):
+    alice, bob, carol = make_user("alice"), make_user("bob"), make_user("carol")
+    connect_google(alice.user_id)
+    connect_google(bob.user_id)
+    make_task(alice.user_id, "Alice's essay", hours=30)
+    make_task(bob.user_id, "Bob's essay", hours=30)
+    make_task(carol.user_id, "Carol's essay", hours=30)  # not connected
+
+    assert google.export_all_connected() == {"users": 2, "exported": 2}
+    assert inserted_names(fake_google) == ["Alice's essay", "Bob's essay"]
+    assert google.export_all_connected() == {"users": 2, "exported": 0}

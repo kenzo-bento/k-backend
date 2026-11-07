@@ -118,16 +118,6 @@ def test_the_planner_pushes_what_it_creates_and_deletes(conn, user, connected, m
     assert ("delete", doomed_event) in connected.calls
 
 
-def test_backfill_pushes_items_made_before_sync_existed(conn, user, connected):
-    with conn:
-        [old] = all_day_data.create(conn, [new("Old")], user.user_id)
-        all_day_data.create(conn, [new("Over", TODAY - timedelta(days=10))], user.user_id)
-
-    assert all_day_google.backfill() == {"pushed": 1}
-    assert links.get_event_id(conn, user.user_id, old.id)
-    assert all_day_google.backfill() == {"pushed": 0}
-
-
 # --- Google -> K. ------------------------------------------------------------------
 
 def test_a_new_all_day_event_is_imported(conn, user, connected):

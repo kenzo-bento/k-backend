@@ -145,27 +145,6 @@ def archive(conn: Connection, user_id: int, id: int) -> tuple[AllDayTask, str | 
     return task, event_id
 
 
-def backfill() -> dict[str, int]:
-    """Run at startup: push every all-day task, not yet over, of a connected
-    user that has no Google event (those made before all-day sync existed).
-    Idempotent and best effort."""
-    conn = get_db()
-    pushed = 0
-    try:
-        for user_id, task_id in links.unlinked_to_push(conn):
-            try:
-                push(conn, user_id, all_day_data.get_one(conn, task_id, user_id))
-                pushed += 1
-            except Missing:
-                pass
-    except Exception:
-        logger.exception("All-day Google backfill failed; it runs again on the next start")
-    finally:
-        conn.close()
-    logger.info("All-day Google backfill: pushed %s", pushed)
-    return {"pushed": pushed}
-
-
 # --- Google -> K. ------------------------------------------------------------------
 
 def handles(conn: Connection, user_id: int, event: dict) -> bool:

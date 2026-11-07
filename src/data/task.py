@@ -298,3 +298,15 @@ def count_tasks(conn: Connection, user_id: int) -> int:
         WHERE user_id = %s
     """
     return conn.execute(qry, (user_id,)).fetchone()[0]
+
+def get_unlinked_upcoming(conn: Connection, user_id: int, now: datetime) -> list[Task]:
+    """The user's tasks made in K. (no Google source) that haven't ended
+    and have no Google event yet, earliest first."""
+    qry = """
+        SELECT t.* FROM task t
+        WHERE t.user_id = %(user_id)s AND t.end_time > %(now)s AND t.source IS NULL
+          AND NOT EXISTS (SELECT 1 FROM map m WHERE m.user_id = t.user_id AND m.task_id = t.id)
+        ORDER BY t.start_time, t.id
+    """
+    rows = conn.execute(qry, {"user_id": user_id, "now": now}).fetchall()
+    return [row_to_model(row) for row in rows]

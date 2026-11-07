@@ -46,7 +46,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from limiter import limiter
 from data import init_db
 import service.integration as google_service
-import service.all_day_google as all_day_google
+import service.integration as integration_service
 import service.recurring as recurring_service
 import service.auth_tokens as auth_tokens
 from jobs.weekly_review import review_all_users
@@ -98,10 +98,11 @@ async def lifespan(app: FastAPI):
             job_executor = "threadpool",
         )
 
-        # Once per start: push all-day tasks that have no Google event yet
-        # (made before all-day sync existed). Idempotent.
+        # Once per start: export to Google everything of K.'s that has no
+        # Google event yet (tasks, series, all-day items), for every
+        # connected user. Idempotent: only unlinked items are pushed.
         await scheduler.add_job(
-            all_day_google.backfill,
+            integration_service.export_all_connected,
             job_executor = "threadpool",
         )
 

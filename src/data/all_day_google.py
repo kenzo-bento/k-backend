@@ -74,15 +74,17 @@ def is_deleted_event(conn: Connection, user_id: int, google_event_id: str) -> bo
     return row is not None
 
 
-def unlinked_to_push(conn: Connection) -> list[tuple[int, int]]:
-    """(user_id, all_day_task_id) of every all-day task, not yet over, of a
-    user connected to Google that has no Google event."""
-    return conn.execute(
+def unlinked_upcoming(conn: Connection, user_id: int, today) -> list[int]:
+    """Ids of the user's all-day tasks made in K. (no Google source) that
+    aren't over and have no Google event yet."""
+    rows = conn.execute(
         """
-        SELECT a.user_id, a.id FROM all_day_task a
-        JOIN google_integration g ON g.user_id = a.user_id
-        LEFT JOIN all_day_google_map m ON m.user_id = a.user_id AND m.all_day_task_id = a.id
-        WHERE m.google_event_id IS NULL AND a.end_date >= current_date - 1
-        ORDER BY a.user_id, a.id
-        """
+        SELECT a.id FROM all_day_task a
+        WHERE a.user_id = %(user_id)s AND a.end_date >= %(today)s AND a.source IS NULL
+          AND NOT EXISTS (SELECT 1 FROM all_day_google_map m
+                          WHERE m.user_id = a.user_id AND m.all_day_task_id = a.id)
+        ORDER BY a.start_date, a.id
+        """,
+        {"user_id": user_id, "today": today},
     ).fetchall()
+    return [row[0] for row in rows]

@@ -1440,6 +1440,11 @@ def sync_google_changes(conn: Connection, user_id: int) -> dict[str, int]:
     each event is committed on its own and replaying is harmless, because
     linked events compare as unchanged and nothing is imported twice.
 
+    After a full sync (the first one after connecting, or after Google
+    expired the token), everything of K.'s that has no Google event yet is
+    exported (``export_unlinked``). It runs after the events are applied, so
+    events K. made under an earlier connection are relinked, not duplicated.
+
     Returns a count of outcomes, e.g. ``{"imported": 2, "pulled": 1}``.
     """
 
@@ -1448,6 +1453,7 @@ def sync_google_changes(conn: Connection, user_id: int) -> dict[str, int]:
         service = _build_service(_get_credentials(conn, integration))
         calendar_id = integration["calendar_id"]
         sync_token = integration["sync_token"]
+        full = sync_token is None
 
         try:
             events, next_token = _list_changes(service, calendar_id, sync_token)
@@ -1460,6 +1466,7 @@ def sync_google_changes(conn: Connection, user_id: int) -> dict[str, int]:
             with conn:
                 google_data.set_sync_token(conn, user_id, None)
 
+            full = True
             events, next_token = _list_changes(service, calendar_id, None)
 
         import service.all_day_google as all_day_google
@@ -1476,6 +1483,11 @@ def sync_google_changes(conn: Connection, user_id: int) -> dict[str, int]:
         with conn:
             google_data.set_sync_token(conn, user_id, next_token)
 
+        if full:
+            exported = export_unlinked(conn, user_id)
+            if exported:
+                outcomes["exported"] += exported
+
     # Imported and updated events are tasks like any other: one reconcile
     # covers them all, and reminders are keyed by task, so re-importing an
     # event never adds a second reminder.
@@ -1484,6 +1496,64 @@ def sync_google_changes(conn: Connection, user_id: int) -> dict[str, int]:
         notifications.sync_after_commit(conn, user_id)
 
     return dict(outcomes)
+
+
+def export_unlinked(conn: Connection, user_id: int) -> int:
+    """Push to Google everything of K.'s that has no Google event yet:
+    timed tasks that haven't ended, weekly series still running, and
+    all-day items not yet over. Items imported from Google are skipped
+    (they already have an event). Each push is best effort, like any other,
+    and only unlinked items are pushed, so running it again adds nothing.
+    Returns how many items were pushed."""
+    import data.all_day as all_day_data
+    import data.all_day_google as all_day_links
+    import data.recurring_google as recurring_google
+    import data.user as user_data
+    import service.all_day_google as all_day_google
+
+    now = datetime.now(timezone.utc)
+    try:
+        today = datetime.now(resolve_timezone(user_data.get_one_by_id(conn, user_id).timezone)).date()
+    except Missing:
+        return 0
+
+    pushed = 0
+    for task in task_data.get_unlinked_upcoming(conn, user_id, now):
+        push_task(conn, user_id, task)
+        pushed += 1
+    for rule_id in recurring_google.unlinked_active_rule_ids(conn, user_id, today):
+        push_series(conn, user_id, rule_id)
+        pushed += 1
+    for item_id in all_day_links.unlinked_upcoming(conn, user_id, today):
+        try:
+            all_day_google.push(conn, user_id, all_day_data.get_one(conn, item_id, user_id))
+            pushed += 1
+        except Missing:
+            pass
+    if pushed:
+        logger.info("Exported %s existing items to Google Calendar for user %s", pushed, user_id)
+    return pushed
+
+
+def export_all_connected() -> dict[str, int]:
+    """Run at startup: ``export_unlinked`` for every user connected to
+    Google, so items made before export existed (or whose push failed)
+    reach their calendar. Idempotent and best effort."""
+    conn = get_db()
+    counts = {"users": 0, "exported": 0}
+    try:
+        user_ids = [row[0] for row in conn.execute("SELECT user_id FROM google_integration").fetchall()]
+        for user_id in user_ids:
+            try:
+                with _user_sync_lock(user_id):
+                    counts["exported"] += export_unlinked(conn, user_id)
+                counts["users"] += 1
+            except Exception:
+                logger.exception("Exporting to Google failed for user %s; it runs again on the next start", user_id)
+    finally:
+        conn.close()
+    logger.info("Google export at startup: %s", counts)
+    return counts
 
 
 def run_incremental_sync(user_id: int) -> None:
