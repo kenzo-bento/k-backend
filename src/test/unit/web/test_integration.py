@@ -150,3 +150,48 @@ def test_webhook_from_unknown_channel_is_acknowledged_and_ignored(client, stub, 
 def test_webhook_needs_no_login(client_for, stub, background):
     stub(google, "verify_watch_notification", 7)
     assert client_for(web_integration.router, authed=False).post("/google/webhook", headers=HEADERS).status_code == 204
+
+
+# --- connecting from the iPhone app ------------------------------------------------------
+
+def test_connect_for_the_app_returns_the_binding_instead_of_a_cookie(client, stub):
+    stub(google, "get_authorization_url", ("https://accounts.google.com/o/oauth2/auth?x=1", "the-binding"))
+    response = client.get("/google/connect", params={"native": "true"})
+    assert response.json() == {"authorization_url": "https://accounts.google.com/o/oauth2/auth?x=1",
+                               "binding": "the-binding", "callback_scheme": "com.kenneth.k"}
+    assert "set-cookie" not in response.headers
+
+
+def test_callback_hands_an_app_flow_back_to_the_app(client, stub, background):
+    stub(google, "is_native_state", True)
+    calls = stub(google, "handle_oauth_callback", 1)
+
+    response = client.get("/google/callback", params={"code": "c", "state": "s"})
+
+    assert response.status_code == 307
+    location = urlparse(response.headers["location"])
+    assert (location.scheme, location.netloc) == ("com.kenneth.k", "google-callback")
+    assert parse_qs(location.query) == {"code": ["c"], "state": ["s"]}
+    assert calls == [] and background == []
+
+    declined = client.get("/google/callback", params={"error": "access_denied", "state": "s"})
+    assert parse_qs(urlparse(declined.headers["location"]).query) == {"error": ["access_denied"]}
+
+
+def test_native_callback_finishes_for_the_signed_in_user(client, stub, background):
+    calls = stub(google, "handle_oauth_callback", 1)
+    response = client.post("/google/native-callback", json={"code": "c", "state": "s", "binding": "b"})
+    assert response.status_code == 200 and response.json() == {"connected": True}
+    assert calls[0][1]["expected_user_id"] == 1 and calls[0][1]["binding"] == "b"
+    assert background == [((1,), {})]
+
+
+def test_native_callback_failure_is_400(client, stub, background):
+    stub(google, "handle_oauth_callback", google.OAuthError("another account"))
+    response = client.post("/google/native-callback", json={"code": "c", "state": "s", "binding": "b"})
+    assert response.status_code == 400 and background == []
+
+
+def test_native_callback_requires_auth(client_for):
+    assert client_for(web_integration.router, authed=False).post(
+        "/google/native-callback", json={"code": "c", "state": "s", "binding": "b"}).status_code == 401

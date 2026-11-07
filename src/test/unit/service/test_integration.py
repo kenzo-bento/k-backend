@@ -776,3 +776,42 @@ def test_startup_exports_for_every_connected_user(conn, make_user, connect_googl
     assert google.export_all_connected() == {"users": 2, "exported": 2}
     assert inserted_names(fake_google) == ["Alice's essay", "Bob's essay"]
     assert google.export_all_connected() == {"users": 2, "exported": 0}
+
+
+# --- connecting from the iPhone app ------------------------------------------------------
+
+def start_native_oauth(user_id):
+    url, binding = google.get_authorization_url(user_id, native=True)
+    return parse_qs(urlparse(url).query), binding
+
+
+def test_an_app_flow_is_marked_native(user):
+    query, _ = start_native_oauth(user.user_id)
+    assert google.is_native_state(query["state"][0])
+    web_query, _ = start_oauth(user.user_id)
+    assert not google.is_native_state(web_query["state"][0])
+    assert not google.is_native_state(query["state"][0] + "x")
+    assert not google.is_native_state(None)
+
+
+def test_the_app_finishes_its_own_flow(conn, user, google_token, fake_google):
+    query, binding = start_native_oauth(user.user_id)
+    assert google.handle_oauth_callback(conn, "code", query["state"][0], binding,
+                                        expected_user_id=user.user_id) == user.user_id
+    assert integration_data.get_integration(conn, user.user_id) is not None
+
+
+def test_the_app_cannot_finish_someone_elses_flow(conn, make_user, google_token):
+    # An attacker sends the victim a link they started; the victim's app
+    # finishes it while signed in as the victim.
+    attacker, victim = make_user("attacker"), make_user("victim")
+    query, binding = start_native_oauth(attacker.user_id)
+    with pytest.raises(google.OAuthError):
+        google.handle_oauth_callback(conn, "code", query["state"][0], binding, expected_user_id=victim.user_id)
+    assert integration_data.get_integration(conn, attacker.user_id) is None
+
+
+def test_an_app_flow_cannot_be_finished_by_a_browser(conn, user, google_token):
+    query, binding = start_native_oauth(user.user_id)
+    with pytest.raises(google.OAuthError):
+        google.handle_oauth_callback(conn, "code", query["state"][0], binding)

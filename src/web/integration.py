@@ -4,7 +4,8 @@ from datetime import datetime
 from data import Connection
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, Header, HTTPException, Query, Response
+from pydantic import BaseModel
 from fastapi.responses import RedirectResponse
 
 import service.integration as service
@@ -63,6 +64,7 @@ def _google_error(exc: service.GoogleAPIError) -> HTTPException:
 @router.get("/connect")
 def connect_google(
     response: Response,
+    native: bool = Query(False, description="The iPhone app is connecting (see /google/native-callback)."),
     current_user: User = Depends(get_current_user),
 ) -> dict:
     """
@@ -71,10 +73,18 @@ def connect_google(
     Returns Google's authorization URL for the frontend to navigate to, and
     sets an HttpOnly cookie the callback checks. The frontend must call this
     with ``credentials: "include"`` so the browser keeps the cookie.
+
+    With ``native``, no cookie is set: the binding is returned to the app,
+    which opens the URL in the system sign-in sheet and hands the binding
+    back to /google/native-callback with Google's code.
     """
     authorization_url, binding = service.get_authorization_url(
-        user_id=current_user.user_id
+        user_id=current_user.user_id, native=native,
     )
+
+    if native:
+        return {"authorization_url": authorization_url, "binding": binding,
+                "callback_scheme": service.NATIVE_CALLBACK_SCHEME}
 
     response.set_cookie(
         BINDING_COOKIE,
@@ -102,6 +112,12 @@ def google_callback(
     declines consent. The first sync runs after the redirect is sent, so
     the user is not kept waiting on a full calendar import.
     """
+    # A flow the iPhone app started goes back to the app, which finishes it
+    # from a signed-in request (/google/native-callback).
+    if service.is_native_state(state):
+        params = {"code": code, "state": state} if code and not error else {"error": error or "invalid_request"}
+        return RedirectResponse(f"{service.NATIVE_CALLBACK_URL}?{urlencode(params)}")
+
     if error or not code or not state:
         return _settings_redirect(False, error or "invalid_request")
 
@@ -119,6 +135,35 @@ def google_callback(
     background_tasks.add_task(service.run_incremental_sync, user_id)
 
     return _settings_redirect(True)
+
+
+class NativeCallback(BaseModel):
+    """What the app's sign-in sheet caught, plus the binding /connect gave it."""
+    code: str
+    state: str
+    binding: str
+
+
+@router.post("/native-callback")
+def native_callback(
+    body: NativeCallback,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    conn: Connection = Depends(db),
+) -> dict:
+    """Finish a connection the iPhone app started. The flow must have been
+    started by this same user; 400 otherwise. Starts the first sync."""
+    try:
+        user_id = service.handle_oauth_callback(
+            conn=conn, code=body.code, state=body.state, binding=body.binding,
+            expected_user_id=current_user.user_id,
+        )
+    except service.OAuthError as exc:
+        logger.warning("Google OAuth (app) rejected: %s", exc.msg)
+        raise HTTPException(status_code=400, detail="Google Calendar couldn't be connected. Try again.")
+
+    background_tasks.add_task(service.run_incremental_sync, user_id)
+    return {"connected": True}
 
 
 @router.get("/status")

@@ -198,7 +198,13 @@ def _rfc3339(value: datetime) -> str:
 # OAuth flow
 # --------------------------------------------------
 
-def get_authorization_url(user_id: int) -> tuple[str, str]:
+# Where the callback sends a flow the iPhone app started: the app's
+# system sign-in sheet (ASWebAuthenticationSession) catches this scheme.
+NATIVE_CALLBACK_SCHEME = "com.kenneth.k"
+NATIVE_CALLBACK_URL = f"{NATIVE_CALLBACK_SCHEME}://google-callback"
+
+
+def get_authorization_url(user_id: int, native: bool = False) -> tuple[str, str]:
     """
     Generate Google's authorization URL.
 
@@ -208,6 +214,12 @@ def get_authorization_url(user_id: int) -> tuple[str, str]:
     started the flow, so a link generated for one K. user cannot be used to
     attach someone else's Google account to it. It also carries the PKCE
     verifier, which never appears in a URL.
+
+    ``native``: the iPhone app started it. Its web view and the sign-in
+    sheet don't share cookies, so the app keeps the binding itself and
+    finishes the flow with ``handle_oauth_callback(..., expected_user_id=)``
+    from a signed-in request; the callback only hands the code back to the
+    app (``is_native_state``).
     """
 
     nonce = secrets.token_urlsafe(32)
@@ -216,6 +228,7 @@ def get_authorization_url(user_id: int) -> tuple[str, str]:
     state = state_serializer.dumps({
         "user_id": user_id,
         "nonce": nonce,
+        "native": native,
     })
 
     binding = binding_serializer.dumps({
@@ -232,11 +245,22 @@ def get_authorization_url(user_id: int) -> tuple[str, str]:
     return authorization_url, binding
 
 
+def is_native_state(state: str | None) -> bool:
+    """Whether ``state`` is a valid state of a flow the iPhone app started."""
+    if not state:
+        return False
+    try:
+        return bool(state_serializer.loads(state, max_age=OAUTH_MAX_AGE).get("native"))
+    except (BadSignature, SignatureExpired):
+        return False
+
+
 def handle_oauth_callback(
     conn: Connection,
     code: str,
     state: str,
     binding: str | None,
+    expected_user_id: int | None = None,
 ) -> int:
     """
     Exchange authorization code for Google credentials.
@@ -258,6 +282,14 @@ def handle_oauth_callback(
         raise OAuthError("OAuth state does not belong to this browser")
 
     user_id = state_data["user_id"]
+
+    # The app finishes its flow from a signed-in request: the flow must be
+    # this user's own, so a link someone else started can't be completed
+    # here. Web flows are tied to the browser by the binding cookie instead.
+    if state_data.get("native") and expected_user_id is None:
+        raise OAuthError("This connection was started in the K. app; finish it there")
+    if expected_user_id is not None and user_id != expected_user_id:
+        raise OAuthError("This connection was started by another account")
 
     flow = _flow(state, binding_data["code_verifier"])
 
