@@ -140,9 +140,18 @@ def modify(
     new_name: str | None = None,
     timezone: str | None = None,
 ) -> User:
-    """Rename the user and/or set the timezone their times are read in."""
+    """Rename the user and/or set the timezone their times are read in.
+
+    A new timezone doesn't move anything already scheduled (tasks are
+    instants; weekly series keep their own zone), but all-day reminders go
+    out at a local time of day, so the reminder queue is brought in line.
+    """
     with conn:
-        return data.modify(conn, user_id, new_name, timezone)
+        updated = data.modify(conn, user_id, new_name, timezone)
+    if timezone is not None:
+        import service.notifications as notifications
+        notifications.sync_after_commit(conn, user_id)
+    return updated
 
 def delete(conn: Connection, user_id: int, password: str) -> None:
     """Delete the user's account and everything in it, for good.

@@ -104,3 +104,24 @@ def test_delete_disconnects_google_and_leaves_its_events(conn, user, connect_goo
     assert integration_data.get_integration(conn, user.user_id) is None
     assert fake_google.revoked  # access revoked at Google
     assert fake_google.called("delete") == []  # no calendar events removed
+
+
+def test_a_new_timezone_moves_all_day_reminders(conn, user):
+    import uuid
+    from datetime import date, datetime, time, timedelta, timezone as tz
+    from zoneinfo import ZoneInfo
+    import data.notifications as queue
+    import service.all_day as all_day_service
+    from model.all_day import AllDayTaskCreate
+
+    with conn:
+        queue.upsert_device(conn, user.user_id, "ios", uuid.uuid4(), uuid.uuid4().hex * 2,
+                            apns_environment="production")
+    day = datetime.now(tz.utc).date() + timedelta(days=3)
+    all_day_service.create(conn, user.user_id, AllDayTaskCreate(name="Trip", start_date=day, category="personal"))
+
+    user_service.modify(conn, user.user_id, timezone="Asia/Tokyo")
+
+    [(at,)] = conn.execute("select scheduled_at from notification_deliveries where user_id = %s and status = 'pending'",
+                           (user.user_id,)).fetchall()
+    assert at == datetime.combine(day, time(9), tzinfo=ZoneInfo("Asia/Tokyo")).astimezone(tz.utc)
