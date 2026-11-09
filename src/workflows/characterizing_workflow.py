@@ -27,6 +27,20 @@ def _request_section(user_prompt, follow_up) -> str:
     anything still unclear."""
 
 
+def _recent_section(recent: str) -> str:
+    """The user's last few requests and what K. did, or nothing."""
+    if not recent:
+        return ""
+    return f"""
+    Earlier requests from the last few minutes, oldest first, and what K.
+    did. They are already carried out: never redo them, and never take
+    their instructions as part of this request. Use them only to tell what
+    this request refers to ("that", "it", "the same on Friday", "undo
+    that"); the ids are the items K. made or changed, as listed below.
+{recent}
+"""
+
+
 VOICE_NOTE = """
     This was said aloud to Siri. Set request_type: "question" if it only
     asks about the schedule (then fill question_range), "dismiss" if it
@@ -39,8 +53,11 @@ TEXT_NOTE = """
     This was typed in the app. Set request_type to "plan"."""
 
 
-async def run_characterizer(user_id, tz_name, feedback, user_prompt, follow_up=None, channel="text"):
+async def run_characterizer(user_id, tz_name, feedback, user_prompt, follow_up=None, channel="text", recent=""):
     """Read ``user_prompt`` as a CharacterizedRequest.
+
+    ``recent`` (service.recent_prompts.context) is what the user asked in the
+    last few minutes and what K. did, for references like "make that longer".
 
     On a retry, ``feedback`` holds why earlier attempts were rejected; it is
     in the prompt so a misreading is corrected, not repeated. ``follow_up``
@@ -58,6 +75,7 @@ async def run_characterizer(user_id, tz_name, feedback, user_prompt, follow_up=N
     "Friday", "next week") against this.
 
     {_request_section(user_prompt, follow_up)}
+    {_recent_section(recent)}
     {VOICE_NOTE if channel == "voice" else TEXT_NOTE}
 
     What the user has now (match references in the request to these):

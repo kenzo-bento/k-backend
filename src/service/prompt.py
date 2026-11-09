@@ -14,6 +14,7 @@ from validation.schedule import validate_proposal
 from workflows.feedback_loop import generate_schedule
 import service.all_day as all_day
 import service.integration as integration
+import service.recent_prompts as recent_prompts
 import service.recurring as recurring
 
 logger = logging.getLogger(__name__)
@@ -129,13 +130,22 @@ async def create(
     """
     follow_up = prompt.follow_up
     user_words = f"{follow_up.original_prompt}\n{follow_up.answer}" if follow_up else prompt.input
+
+    # What K. understood, kept with the prompt for the next request.
+    understood: list[str] = []
+
+    async def note_understood(summary: str):
+        understood.append(summary)
+        if on_understood:
+            await on_understood(summary)
+
     proposal = await generate_schedule(
         user_id=user_id,
         user_prompt=user_words,
         timezone=timezone,
         validate_proposal=validate_proposal,
         on_status = on_status,
-        on_understood = on_understood,
+        on_understood = note_understood,
         allow_clarification = prompt.allow_clarification,
         follow_up = follow_up,
         channel = prompt.channel,
@@ -231,7 +241,7 @@ async def create(
     for event_id in deleted_all_day_events:
         all_day.google.push_delete(conn, user_id, event_id)
 
-    return PromptResult(
+    result = PromptResult(
         created=[*map(CalendarItem.from_task, created)],
         updated=[*map(CalendarItem.from_task, updated)],
         moved=[*map(CalendarItem.from_occurrence, moved)],
@@ -242,6 +252,9 @@ async def create(
         all_day_created=all_day_created,
         all_day_updated=all_day_updated,
     )
+    # So a follow-up ("make that 2 hours") can be read against what was done.
+    recent_prompts.record(conn, user_id, user_words, understood[0] if understood else None, result, timezone)
+    return result
 
 
 def _tz(timezone_name):

@@ -191,6 +191,7 @@ USER_TABLES = (
     "profile",
     "user_memories",
     "user_feedback",
+    "recent_prompt",
     "xuser",
 )
 

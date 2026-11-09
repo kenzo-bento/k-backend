@@ -143,6 +143,11 @@ async def generate_schedule(
         conn.close()
 
     import service.memory as memory_service
+    import service.recent_prompts as recent_prompts
+
+    # What the user asked in the last few minutes, for the characterizer
+    # only: read once, since it doesn't change between attempts.
+    recent = recent_prompts.context(user_id)
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         # 1. Characterize the request. Feedback from a failed attempt is
@@ -154,7 +159,7 @@ async def generate_schedule(
 
         characterized = await run_characterizer(tz_name = tz_name, feedback = feedback, user_id = user_id,
                                                 user_prompt = user_prompt, follow_up = follow_up,
-                                                channel = channel)
+                                                channel = channel, recent = recent)
         if not isinstance(characterized, CharacterizedRequest):
             feedback = [
                 *feedback,
