@@ -2,7 +2,8 @@ from agents.profiler import profiler_agent
 from helper.json import to_json
 from model.profile import Profile, ProfilerUpdate
 
-async def run_profiler(user_id: int, weekly_evaluations, profile: Profile | None = None) -> ProfilerUpdate:
+async def run_profiler(user_id: int, weekly_evaluations, profile: Profile | None = None,
+                       memories: str = "") -> ProfilerUpdate:
 
     result = await profiler_agent.ainvoke(
         {
@@ -18,6 +19,11 @@ async def run_profiler(user_id: int, weekly_evaluations, profile: Profile | None
 
                     ## Recent Weekly Evaluations
                     {weekly_evaluations}
+
+                    ## What the user has told K. after tasks
+                    {memories.strip() or "Nothing yet."}
+                    Use these when rewriting model_notes, weighted as they
+                    say; don't copy them over word for word.
                     """
                 }
             ]

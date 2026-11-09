@@ -221,8 +221,9 @@ def test_logout_all_needs_an_access_token_and_the_header(client, account):
     assert client.post("/user/auth/logout-all", headers=bearer(response)).status_code == 403
 
 
-def test_deleting_the_account_removes_its_refresh_tokens(client, account, conn):
+def test_deleting_the_account_removes_its_refresh_tokens(client, account, conn, password):
     _, response = account()
-    client.delete("/user/me", headers=bearer(response))
+    assert client.request("DELETE", "/user/me", json={"password": password},
+                          headers=bearer(response)).status_code == 204
     assert conn.execute("SELECT count(*) FROM refresh_token").fetchone() == (0,)
     assert refresh_with(client, response.cookies.get("k_refresh")).status_code == 401

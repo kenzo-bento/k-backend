@@ -265,6 +265,8 @@ Do not invent preferences, infer motivation from incomplete tasks, or treat one 
 
 Explicit preferences should not be overridden by inferred behavior.
 
+The profile may end with "What K. has learned from this user's feedback". Check that the plan respects the explicit preferences there that apply to the work it places (an explicit preference broken without a reason the request or a fixed commitment gives is a real issue), and that duration notes were used for similar work. Inferred preferences and observations are soft: a plan that departs from them is not a defect.
+
 Soft preferences are not hard constraints unless the user or application makes them mandatory.
 
 A schedule does not need to satisfy every soft preference to be approved.

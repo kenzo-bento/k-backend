@@ -498,3 +498,33 @@ def test_the_question_range_picks_the_days(conn):
     huge = CHARACTERIZED.model_copy(update={"question_range": QuestionRange(
         start_date=date(2027, 1, 1), end_date=date(2027, 12, 31))})
     assert len(question_days(huge, today)) == MAX_QUESTION_DAYS
+
+
+# --- what K. has learned reaches the planner ---------------------------------------------
+
+def test_learned_memories_reach_the_schedulers_and_the_reviewer(agents, conn, user):
+    import data.memory as memory_data
+    from model.memory import MemoryScope
+
+    with conn:
+        memory_data.insert_memory(conn, user.user_id, memory_text="Prefers studying in the morning.",
+                                  memory_type="explicit_preference", scope=MemoryScope(), confidence=0.9,
+                                  expires_at=None)
+    script, seen = agents
+
+    asyncio.run(loop.generate_schedule(user_id=user.user_id, user_prompt="study chemistry", timezone="UTC",
+                                       validate_proposal=script["validate"]))
+
+    assert "Prefers studying in the morning." in seen["scheduler_profiles"][0]
+    assert "Prefers studying in the morning." in seen["reviewer_profiles"][0]
+
+
+def test_planning_goes_ahead_without_memories(agents, monkeypatch):
+    import service.memory as memory_service
+
+    async def broken(*args):
+        return "", frozenset()
+    monkeypatch.setattr(memory_service, "planning_context", broken)
+    script, seen = agents
+    assert names(generate(script)) == ["attempt 1"]
+    assert "What K. has learned" not in seen["scheduler_profiles"][0]

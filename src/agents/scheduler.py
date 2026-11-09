@@ -1,5 +1,6 @@
 from agents.factory import create_agent
 from schemas.schedule import TaskProposal
+from tools.memory_tools import search_memories
 from tools.schedule_tools import (
     get_available_slots,
 )
@@ -49,6 +50,7 @@ Follow these rules:
 3. Do not reread the behavioral preference profile if its contents have already been supplied.
 4. Retrieve missing information only when it materially affects the proposal.
 5. Batch independent read operations when supported by the available tools.
+6. The profile already lists what K. has learned about the user that applies to this request. Call `search_memories` only when something you need isn't there (how long a kind of work takes them, when it suits them), at most once, with all your questions together, and in the same turn as another tool call rather than on its own.
 6. Do not repeatedly retrieve the same task history, routine, or availability information.
 7. Do not call tools to verify information that is already authoritative in the supplied context.
 8. Call `get_quality_of_schedule` at most once, and only when you are choosing between real alternatives. It is limited to one call per run.
@@ -398,6 +400,13 @@ Do not create unnecessary subtasks or duplicate existing study work.
 
 Use the behavioral profile supplied in the request.
 
+The profile may end with "What K. has learned from this user's feedback": memories from what the user told K. after earlier tasks, each tagged with its kind, what it applies to, and how certain it is.
+- **Explicit preferences** are the user's own rules ("Prefers studying in the morning"). Follow them when placing matching work, unless the request itself or a fixed commitment says otherwise.
+- **Inferred preferences and observations** are soft. Use them to choose between otherwise similar slots; never let them override the request, a fixed item, or an explicit preference.
+- **Duration notes** ("Essays take about twice the planned time") size similar new work: give it more time, or more sittings, accordingly.
+- **"For now" items** are temporary circumstances; respect them until their date.
+- When a memory conflicts with an existing commitment, the commitment wins; place the work as close to the preference as the schedule allows.
+
 Distinguish:
 - Explicit preferences.
 - Repeated behavioral patterns.
@@ -572,6 +581,7 @@ TOOLS = [
     get_quality_of_schedule,
     get_all_future_tasks,
     get_recurring_tasks,
+    search_memories,
 ]
 
 

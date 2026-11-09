@@ -1,5 +1,6 @@
 from agents.factory import create_agent
 from schemas.schedule import RecurringProposal
+from tools.memory_tools import search_memories
 from tools.schedule_tools import get_available_slots
 from tools.task_tools import (
     get_next_week_tasks,
@@ -41,6 +42,7 @@ Always return a valid structured `RecurringProposal` conforming exactly to the a
 2. Call `get_recurring_tasks` once before proposing any change, to see the existing series and their real IDs.
 3. The request includes the user's schedule for the next seven days. Call the task tools only when you must choose a time yourself and need days beyond it.
 4. Do not repeat tool calls for information you already have.
+5. The profile already lists what K. has learned about the user that applies to this request. Call `search_memories` only when something you need for a series isn't there (when a kind of work suits them), at most once, with all your questions together, alongside another tool call.
 5. Do not restart the whole analysis because of a minor issue. Correct the affected part.
 
 ## 3. How Recurring Tasks Work
@@ -173,6 +175,7 @@ TOOLS = [
     get_next_week_tasks,
     get_all_future_tasks,
     get_available_slots,
+    search_memories,
 ]
 
 

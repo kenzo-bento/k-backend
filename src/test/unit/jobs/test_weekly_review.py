@@ -21,7 +21,7 @@ def profiler(monkeypatch):
         update = ProfilerUpdate(focus_length=40)
         calls = []
 
-    async def run_profiler(user_id, weekly_evaluations, profile=None):
+    async def run_profiler(user_id, weekly_evaluations, profile=None, memories=""):
         Profiler.calls.append({"user_id": user_id, "weekly_evaluations": weekly_evaluations,
                                "profile": profile})
         return Profiler.update

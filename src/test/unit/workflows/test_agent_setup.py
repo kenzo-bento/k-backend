@@ -33,7 +33,7 @@ from agents.recurring_scheduler import recurring_scheduler_agent
 
 def test_the_schedulers_are_plain_agents_without_self_validation():
     assert tools(scheduler_agent) == {"get_next_week_tasks", "get_available_slots", "get_quality_of_schedule",
-                                      "get_all_future_tasks", "get_recurring_tasks"}
+                                      "get_all_future_tasks", "get_recurring_tasks", "search_memories"}
     assert not tools(recurring_scheduler_agent) & FILESYSTEM
     assert any("ToolCallLimitMiddleware[get_quality_of_schedule]" in name for name in scheduler_agent.nodes)
 
@@ -65,3 +65,24 @@ def test_the_all_day_scheduler_is_a_plain_agent_with_its_own_tools():
     assert "all_day_scheduler" in PLAIN_AGENTS
     assert "all_day_scheduler" in MODEL_CALL_LIMITS and "all_day_scheduler" in TOOL_CALL_LIMITS
     assert any("ToolCallLimitMiddleware" in name for name in all_day_scheduler_agent.nodes)
+
+
+def test_the_memory_extractor_is_a_cheap_plain_agent_without_tools():
+    from agents.factory import DEFAULT_MODELS, FALLBACK_MODEL, PLAIN_AGENTS
+    from agents.memory_extractor import memory_extractor_agent
+
+    assert tools(memory_extractor_agent) == set()
+    assert "memory_extractor" in PLAIN_AGENTS
+    assert DEFAULT_MODELS.get("memory_extractor", FALLBACK_MODEL) == FALLBACK_MODEL
+
+
+
+def test_search_memories_is_limited_to_one_call_per_run():
+    from agents.factory import PER_TOOL_LIMITS
+    from agents.recurring_scheduler import recurring_scheduler_agent
+
+    assert PER_TOOL_LIMITS["scheduler"]["search_memories"] == 1
+    assert PER_TOOL_LIMITS["recurring_scheduler"]["search_memories"] == 1
+    assert "search_memories" in tools(recurring_scheduler_agent)
+    assert any("ToolCallLimitMiddleware[search_memories]" in name for name in scheduler_agent.nodes)
+    assert any("ToolCallLimitMiddleware[search_memories]" in name for name in recurring_scheduler_agent.nodes)

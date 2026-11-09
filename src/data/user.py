@@ -189,6 +189,8 @@ USER_TABLES = (
     "weekly_evaluation",
     "project",
     "profile",
+    "user_memories",
+    "user_feedback",
     "xuser",
 )
 

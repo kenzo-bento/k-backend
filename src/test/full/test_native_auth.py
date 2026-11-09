@@ -302,7 +302,8 @@ def test_signing_out_one_account_leaves_the_other(client, register, native_login
     assert native_refresh(client, bob_app.json()["refresh_token"]).status_code == 200
 
 
-def test_deleting_the_account_ends_the_app_session(client, app_user):
+def test_deleting_the_account_ends_the_app_session(client, app_user, password):
     _, response = app_user
-    client.delete("/user/me", headers=bearer(response))
+    assert client.request("DELETE", "/user/me", json={"password": password},
+                          headers=bearer(response)).status_code == 204
     assert native_refresh(client, response.json()["refresh_token"]).status_code == 401

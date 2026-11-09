@@ -142,6 +142,8 @@ async def generate_schedule(
     finally:
         conn.close()
 
+    import service.memory as memory_service
+
     for attempt in range(1, MAX_ATTEMPTS + 1):
         # 1. Characterize the request. Feedback from a failed attempt is
         #    fed back here too, so a misreading is corrected rather than
@@ -182,11 +184,22 @@ async def generate_schedule(
 
         if on_status:
             await on_status("scheduling")
+
+        # 1c. What K. has learned from the user's feedback that applies to
+        #     this request (service.memory.planning_context): chosen by the
+        #     request's activities and categories, usually with one query and
+        #     no embedding call. Added to the profile the schedulers and the
+        #     reviewer read; search_memories leaves these out. Never fails
+        #     planning.
+        memories, shown = await memory_service.planning_context(user_id, characterized)
+        memory_service.SHOWN_MEMORIES.set(shown)
+        attempt_profile = profile + memories
+
         # 2. Ask the scheduler(s) to propose changes, using the stored
         #    profile. The request's targets pick the task, recurring and
         #    all-day schedulers that run, in parallel; see
         #    workflows.scheduling_workflow.
-        proposal = await run_scheduler(user_id, characterized, profile, feedback, tz_name,
+        proposal = await run_scheduler(user_id, characterized, attempt_profile, feedback, tz_name,
                                        attempt=attempt, previous=previous)
 
         if not isinstance(proposal, ScheduleProposal):
@@ -247,7 +260,7 @@ async def generate_schedule(
         #     then judge the proposal with the moves included.
         if not validation.valid and validation.displaced:
             repaired = await repair_displacements(
-                user_id, characterized, profile, feedback, tz_name, proposal, validation.displaced,
+                user_id, characterized, attempt_profile, feedback, tz_name, proposal, validation.displaced,
                 attempt=attempt,
             )
             if isinstance(repaired, ScheduleProposal):
@@ -275,7 +288,7 @@ async def generate_schedule(
         key = proposal.model_dump_json()
         review = reviews.get(key)
         if review is None:
-            review = await run_reviewer(user_prompt, profile, proposal, feedback, user_id, tz_name)
+            review = await run_reviewer(user_prompt, attempt_profile, proposal, feedback, user_id, tz_name)
             if isinstance(review, ReviewResult):
                 reviews[key] = review
 

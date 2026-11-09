@@ -235,6 +235,15 @@ class CharacterizedRequest(BaseModel):
         description="For a question: the local days it is about. 'Next week' is Monday through Sunday.",
     )
 
+    activities: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The kinds of work the request involves, short and lowercase, like "
+            "'studying', 'essays', 'problem sets', 'gym', 'meetings', 'errands'. "
+            "K. uses them to recall what it learned about how the user does them."
+        ),
+    )
+
     summary: str = Field(
         default="",
         description=(

@@ -591,6 +591,7 @@ The conceptual fields are:
 - `ambiguities`: Material unresolved uncertainties.
 - `assumptions`: Assumptions used to produce the characterization.
 - `request_type`: "plan", or for spoken requests "question" or "dismiss"; `question_range` for a question.
+- `activities`: the kinds of work the request involves, short and lowercase ("studying", "essays", "gym"); one or two words each, no names or dates.
 - `summary`: one short sentence of what K. will do, shown to the user right away.
 - `clarification`: a question for the user, only in the cases of "When to Ask the User"; usually null.
 

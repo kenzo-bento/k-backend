@@ -46,17 +46,20 @@ store = InMemoryStore() # Use PostGre in production
 # longer. None of these agents uses them: they get the schedule and the
 # profile in their prompts. On Haiku the reviewer spent almost all of its
 # tokens grepping and re-reading evicted tool results.
-PLAIN_AGENTS = {"characterizer", "reviewer", "scheduler", "recurring_scheduler", "all_day_scheduler", "answerer"}
+PLAIN_AGENTS = {"characterizer", "reviewer", "scheduler", "recurring_scheduler", "all_day_scheduler", "answerer", "memory_extractor"}
 
 # Per-run caps. The model limit ends a runaway loop; the tool limit makes
 # the agent answer with what it has. The deep-agent cap is a safety net
 # (one Haiku scheduler run once called a single tool 348 times).
-MODEL_CALL_LIMITS = {"characterizer": 3, "reviewer": 10, "scheduler": 10, "recurring_scheduler": 8, "all_day_scheduler": 6, "answerer": 2}
-TOOL_CALL_LIMITS = {"reviewer": 6, "scheduler": 8, "recurring_scheduler": 6, "all_day_scheduler": 4}
+MODEL_CALL_LIMITS = {"characterizer": 3, "reviewer": 10, "scheduler": 10, "recurring_scheduler": 8, "all_day_scheduler": 6, "answerer": 2, "memory_extractor": 2}
+TOOL_CALL_LIMITS = {"reviewer": 6, "scheduler": 9, "recurring_scheduler": 7, "all_day_scheduler": 4}
 # Caps on single tools: scoring passes the whole proposal as arguments, so
 # each call costs output tokens and a turn. The application validates the
 # result deterministically afterwards anyway.
-PER_TOOL_LIMITS = {"scheduler": {"get_quality_of_schedule": 1}}
+PER_TOOL_LIMITS = {
+    "scheduler": {"get_quality_of_schedule": 1, "search_memories": 1},
+    "recurring_scheduler": {"search_memories": 1},
+}
 DEEP_AGENT_TOOL_CALL_LIMIT = 40
 
 DEFAULT_MODELS = {

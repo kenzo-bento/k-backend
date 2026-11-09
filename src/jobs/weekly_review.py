@@ -71,6 +71,8 @@ async def evaluate_previous_week(user_id: int) -> int:
             profile = profile_data.get(conn, user_id)
         except Missing:
             profile = None
+        import service.memory as memory_service
+        memories = memory_service.profiler_context(conn, user_id)
     finally:
         conn.close()
 
@@ -93,7 +95,8 @@ async def evaluate_previous_week(user_id: int) -> int:
     # 5. Pass the evaluation and current profile to the profiler, which
     # returns schedule fields and rewritten model_notes. Fields it left
     # null are dropped so they keep their stored values.
-    new_update = await run_profiler(user_id = user_id, weekly_evaluations = evaluation, profile = profile)
+    new_update = await run_profiler(user_id = user_id, weekly_evaluations = evaluation, profile = profile,
+                                    memories = memories)
     new_update = ProfilerUpdate(**new_update.model_dump(exclude_none = True))
     if new_update.model_fields_set:
         conn = get_db()

@@ -39,7 +39,7 @@ from apscheduler import AsyncScheduler, ConflictPolicy
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import FastAPI
-from web import prompt, task, user, profile, integration, calendar, recurring, auth, native_auth, notifications, all_day
+from web import prompt, task, user, profile, integration, calendar, recurring, auth, native_auth, notifications, all_day, memory
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from fastapi.middleware.cors import CORSMiddleware
@@ -48,6 +48,7 @@ from data import init_db
 import service.integration as google_service
 import service.integration as integration_service
 import service.recurring as recurring_service
+import service.memory as memory_service
 import service.auth_tokens as auth_tokens
 from jobs.weekly_review import review_all_users
 
@@ -65,6 +66,16 @@ async def lifespan(app: FastAPI):
             google_service.renew_expiring_channels,
             IntervalTrigger(hours = 12),
             id = "renew_google_channels",
+            job_executor = "threadpool",
+            conflict_policy = ConflictPolicy.replace,
+        )
+
+        # Every 10 minutes, retry feedback whose memory extraction failed or
+        # was cut off, and embed memories still without an embedding.
+        await scheduler.add_schedule(
+            memory_service.sweep,
+            IntervalTrigger(minutes = 10),
+            id = "memory_sweep",
             job_executor = "threadpool",
             conflict_policy = ConflictPolicy.replace,
         )
@@ -136,6 +147,7 @@ app.include_router(profile.router)
 app.include_router(calendar.router)
 app.include_router(recurring.router)
 app.include_router(all_day.router)
+app.include_router(memory.router)
 
 init_db()
 

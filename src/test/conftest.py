@@ -38,6 +38,9 @@ os.environ.update({
     "FRONTEND_URL": "http://localhost:5173",
     # An empty DSN disables Sentry, so test failures are never reported.
     "SENTRY_DSN": "",
+    # No embeddings provider: tests that need vectors fake them.
+    "GEMINI_API_KEY": "",
+    "GOOGLE_API_KEY": "",
 })
 
 import pytest

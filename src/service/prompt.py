@@ -57,7 +57,7 @@ class PromptResult:
     removed: list[Removed] = field(default_factory=list)
     remembered: list[str] = field(default_factory=list)
     all_day_created: list[AllDayTask] = field(default_factory=list)
-    all_day_updated: list[AllDayTask] = field(default_factory=list)
+    all_day_updated: list [AllDayTask] = field(default_factory=list)
 
     @property
     def items(self) -> list[CalendarItem]:
